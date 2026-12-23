@@ -1,0 +1,6 @@
+Package {
+    name: "weft"
+    version: "0.1.0"
+    caps: [.Clock, .Stdio]
+    test_caps: [.Clock]
+}

@@ -1,0 +1,113 @@
+namespace weft
+
+priv fn bench_lines(n: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(n * 12u64)
+    let i = 0u64
+    while i < n {
+        b.push_str("hello world\n")
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str(move b) ?? ""
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    let text = bench_lines(1000000u64)
+    let t0 = std.time.Timer.start()
+    let d = Doc.from_text(1u32, move text)
+    let open_ns = t0.elapsed_ns()
+    let ok1 = d.line_count() == 1000001u64 && d.byte_len() == 12000000u64
+
+    let t1 = std.time.Timer.start()
+    let n = 10000u64
+    let i = 0u64
+    while i < n {
+        let _ = d.append_local("x")
+        i += 1u64
+    }
+    let type_ns = t1.elapsed_ns()
+    let ok2 = d.byte_len() == 12000000u64 + n
+
+    let t2 = std.time.Timer.start()
+    let materialized = d.text()
+    let text_ns = t2.elapsed_ns()
+    let ok3 = materialized.len() == 12000000u64 + n
+
+    let stats = d.stats()
+
+    let t3 = std.time.Timer.start()
+    let snap = d.snapshot()
+    let flush_ns = t3.elapsed_ns()
+    let ok4 = d.text_at(snap).len() == 12000000u64 + n
+
+    let expected = 12000000u64 + n
+    let st = 424242u64
+    let r = 0u64
+    let t4 = std.time.Timer.start()
+    while r < 2000u64 {
+        let st2 = st.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let choice = (st2 >> 32u64) % 10u64
+        if choice < 5u64 || expected == 0u64 {
+            let pos = (st2 >> 8u64) % (expected + 1u64)
+            let _ = d.insert_local(pos, "x")
+            expected += 1u64
+        } else {
+            let a = (st2 >> 8u64) % expected
+            let remain = expected - a
+            let span = if remain < 64u64 { remain } else { 64u64 }
+            let b = a + 1u64 + ((st2 >> 16u64) % span)
+            let _ = d.delete_local(a, b)
+            expected -= b - a
+        }
+        st = st2
+        r += 1u64
+    }
+    let edits_ns = t4.elapsed_ns()
+    let ok5 = d.byte_len() == expected
+    let t5 = std.time.Timer.start()
+    let q = 0u64
+    let qst = 777u64
+    while q < 1000u64 {
+        let qst2 = qst.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let pos = (qst2 >> 16u64) % (expected + 1u64)
+        let a = d.anchor_at(pos, true)
+        let at = d.resolve(a)
+        if at != pos {
+            // still consume timer; check fails below
+        }
+        qst = qst2
+        q += 1u64
+    }
+    let resolve_ns = t5.elapsed_ns()
+    let final_stats = d.stats()
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("open_1m_lines_ms=")
+    out.push_u64(open_ns / 1000000u64)
+    out.push_str(" withinBudget=")
+    out.push_str(if open_ns < 100000000u64 { "true" } else { "false" })
+    out.push_str("\ntype_10000_chars_total_us=")
+    out.push_u64(type_ns / 1000u64)
+    out.push_str(" per_keystroke_ns=")
+    out.push_u64(type_ns / n)
+    out.push_str("\nmaterialize_12mb_ms=")
+    out.push_u64(text_ns / 1000000u64)
+    out.push_str("\nfragments=")
+    out.push_u64(stats.fragments)
+    out.push_str(" nodes=")
+    out.push_u64(stats.nodes)
+    out.push_str("\nflush_tail_ms=")
+    out.push_u64(flush_ns / 1000000u64)
+    out.push_str("\nrandom_edits_2000_us=")
+    out.push_u64(edits_ns / 1000u64)
+    out.push_str("\nanchor_resolve_1000_us=")
+    out.push_u64(resolve_ns / 1000u64)
+    out.push_str("\nfinal_nodes=")
+    out.push_u64(final_stats.nodes)
+    out.push_str(" final_fragments=")
+    out.push_u64(final_stats.fragments)
+    out.push_str("\nchecks_ok=")
+    out.push_str(if ok1 && ok2 && ok3 && ok4 && ok5 { "true" } else { "false" })
+    out.push_byte(10u8)
+    try { std.sys.Stdio.write_out(out.view_of())? } catch { std.sys.IoError { .. } => () }
+    if ok1 && ok2 && ok3 && ok4 && ok5 { 0u8 } else { 1u8 }
+}

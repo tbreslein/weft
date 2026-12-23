@@ -1,5 +1,5 @@
 {
-  description = "Tyxt — an Emacs-inspired code editor for agentic engineering";
+  description = "Weft — a CRDT rope library for Blood";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -74,7 +74,7 @@
           buildPhase = if isLinux then ''
             runHook preBuild
 
-            work=$TMPDIR/tyxt-blood-build
+            work=$TMPDIR/weft-blood-build
             mkdir -p "$work/src" "$work/home"
             cp -R ${bloodSource}/. "$work/src/"
             chmod -R u+w "$work/src"
@@ -163,7 +163,7 @@
             };
 
             shellHook = ''
-              echo "Tyxt dev shell — $(blood --version | head -n 1)"
+              echo "Weft dev shell — $(blood --version | head -n 1)"
             '';
           };
         }

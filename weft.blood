@@ -1,0 +1,3407 @@
+namespace weft
+
+// Weft: a CRDT rope for Blood.
+//
+// Visible text is a persistent copy-on-write B-tree over pieces of immutable
+// insertion fragments. Fragment insertion order is a deterministic tree keyed
+// by parent anchor + Lamport/actor/seq priority. Deletes carry concrete
+// fragment spans plus the deleter's version vector; undo/redo toggles edit
+// visibility with replicated absolute counts ordered by (Lamport, actor).
+
+priv fn umin(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+priv fn umax(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+priv const LEAF_MAX: u64 = 64u64
+priv const INT_MAX: u64 = 32u64
+priv const PIECE_CHUNK: u64 = 8192u64
+priv const LEAF_BYTES: u64 = 65536u64
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct FragmentId {
+    pub actor: u32,
+    pub seq: u64,
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct EditId {
+    pub actor: u32,
+    pub seq: u64,
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct TransactionId {
+    pub actor: u32,
+    pub seq: u64,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Anchor {
+    pub frag: Option<FragmentId>,
+    pub offset: u32,
+    pub bias_right: bool,
+}
+
+pub fn Anchor.root() -> Anchor {
+    Anchor { frag: .None, offset: 0u32, bias_right: true }
+}
+
+pub fn Anchor.at(frag: FragmentId, offset: u32, bias_right: bool) -> Anchor {
+    Anchor { frag: .Some(frag), offset, bias_right }
+}
+
+// Version vector: actor -> contiguous applied prefix seq, sorted by actor.
+pub struct VersionVector {
+    entries: Vec<(u32, u64)>,
+}
+
+priv fn vv_find(entries: Vec<(u32, u64)>, actor: u32) -> u64 {
+    let lo = 0u64
+    let hi = entries.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        let a = entries[mid].0
+        if a == actor {
+            return mid
+        } else if a < actor {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+pub fn VersionVector.new() -> VersionVector {
+    VersionVector { entries: [] }
+}
+
+pub fn VersionVector.from_entries(entries: Vec<(u32, u64)>) -> VersionVector {
+    let out = VersionVector.new()
+    for kv in entries {
+        out.set(kv.0, kv.1)
+    }
+    out
+}
+
+pub fn VersionVector.get(v: VersionVector, actor: u32) -> u64 {
+    let i = vv_find(v.entries, actor)
+    if i < v.entries.len() && v.entries[i].0 == actor {
+        v.entries[i].1
+    } else {
+        0u64
+    }
+}
+
+// In-place insert/update; entries stay sorted by actor and duplicate actors max.
+pub fn VersionVector.set(mut v: VersionVector, actor: u32, seq: u64) {
+    let i = vv_find(v.entries, actor)
+    let n = v.entries.len()
+    if i < n && v.entries[i].0 == actor {
+        let cur = v.entries[i].1
+        if seq > cur {
+            v.entries.items.set(i, (actor, seq))
+        }
+    } else {
+        v.entries.push((0u32, 0u64))
+        let j = n
+        while j > i {
+            v.entries.items.set(j, v.entries[j - 1u64])
+            j -= 1u64
+        }
+        v.entries.items.set(i, (actor, seq))
+    }
+}
+
+pub fn VersionVector.covers(v: VersionVector, actor: u32, seq: u64) -> bool {
+    seq <= v.get(actor)
+}
+
+pub fn VersionVector.entries(v: VersionVector) -> Vec<(u32, u64)> {
+    v.entries.clone()
+}
+
+pub fn VersionVector.len(v: VersionVector) -> u64 {
+    v.entries.len()
+}
+
+pub fn VersionVector.is_empty(v: VersionVector) -> bool {
+    v.entries.len() == 0u64
+}
+
+pub fn VersionVector.merge(mut v: VersionVector, other: VersionVector) {
+    for kv in other.entries {
+        v.set(kv.0, kv.1)
+    }
+}
+
+// Exact observed op ids as disjoint, non-adjacent inclusive seq ranges per actor.
+@derive(Copy, std.Eq, std.Show)
+pub struct SeqSpan {
+    pub lo: u64,
+    pub hi: u64,
+}
+
+@derive(Copy)
+priv struct KnownRange {
+    actor: u32,
+    lo: u64,
+    hi: u64,
+}
+
+pub struct KnownSet {
+    entries: Vec<KnownRange>,
+}
+
+pub fn KnownSet.new() -> KnownSet {
+    KnownSet { entries: [] }
+}
+
+pub fn KnownSet.from_version(v: VersionVector) -> KnownSet {
+    let k = KnownSet.new()
+    for kv in v.entries {
+        if kv.1 > 0u64 {
+            k.entries.push(KnownRange { actor: kv.0, lo: 1u64, hi: kv.1 })
+        }
+    }
+    k
+}
+
+priv fn known_remove_at(mut entries: Vec<KnownRange>, idx: u64) {
+    let n = entries.len()
+    let i = idx
+    while i + 1u64 < n {
+        entries.items.set(i, entries[i + 1u64])
+        i += 1u64
+    }
+    entries.truncate(n - 1u64)
+}
+
+priv fn known_insert_at(mut entries: Vec<KnownRange>, idx: u64, r: KnownRange) {
+    let old = entries.len()
+    entries.push(KnownRange { actor: 0u32, lo: 0u64, hi: 0u64 })
+    let j = old
+    while j > idx {
+        entries.items.set(j, entries[j - 1u64])
+        j -= 1u64
+    }
+    entries.items.set(idx, r)
+}
+
+pub fn KnownSet.len(k: KnownSet) -> u64 {
+    k.entries.len()
+}
+
+pub fn KnownSet.has(k: KnownSet, actor: u32, seq: u64) -> bool {
+    let i = 0u64
+    while i < k.entries.len() {
+        let r = k.entries[i]
+        if r.actor == actor {
+            if seq >= r.lo && seq <= r.hi {
+                return true
+            }
+            if seq < r.lo {
+                return false
+            }
+        } else if r.actor > actor {
+            return false
+        }
+        i += 1u64
+    }
+    false
+}
+
+// Returns true if seq was new; maintains merged sorted ranges in place.
+pub fn KnownSet.insert(mut k: KnownSet, actor: u32, seq: u64) -> bool {
+    let left: Option<u64> = .None
+    let right: Option<u64> = .None
+    let i = 0u64
+    let n = k.entries.len()
+    while i < n {
+        let r = k.entries[i]
+        if r.actor < actor {
+            i += 1u64
+        } else if r.actor > actor {
+            break
+        } else {
+            if seq >= r.lo && seq <= r.hi {
+                return false
+            }
+            if seq > r.hi && seq - r.hi == 1u64 {
+                left = .Some(i)
+            }
+            if r.lo > seq && r.lo - seq == 1u64 {
+                right = .Some(i)
+            }
+            if r.lo > seq {
+                break
+            }
+            i += 1u64
+        }
+    }
+    match left {
+        .Some(li) => {
+            match right {
+                .Some(ri) => {
+                    let lo = k.entries[li].lo
+                    let hi = k.entries[ri].hi
+                    k.entries.items.set(li, KnownRange { actor, lo, hi })
+                    known_remove_at(mut k.entries, ri)
+                }
+                .None => {
+                    let lo = k.entries[li].lo
+                    k.entries.items.set(li, KnownRange { actor, lo, hi: seq })
+                }
+            }
+        }
+        .None => {
+            match right {
+                .Some(ri) => {
+                    let hi = k.entries[ri].hi
+                    k.entries.items.set(ri, KnownRange { actor, lo: seq, hi })
+                }
+                .None => {
+                    let j = 0u64
+                    while j < k.entries.len() {
+                        let r = k.entries[j]
+                        if r.actor > actor || (r.actor == actor && r.lo > seq) {
+                            break
+                        }
+                        j += 1u64
+                    }
+                    known_insert_at(mut k.entries, j, KnownRange { actor, lo: seq, hi: seq })
+                }
+            }
+        }
+    }
+    true
+}
+
+// Contiguous prefix from seq 1 for actor, or 0 if seq 1 has not been observed.
+pub fn KnownSet.prefix(k: KnownSet, actor: u32) -> u64 {
+    let i = 0u64
+    while i < k.entries.len() {
+        let r = k.entries[i]
+        if r.actor == actor {
+            if r.lo == 1u64 {
+                return r.hi
+            }
+            return 0u64
+        }
+        if r.actor > actor {
+            return 0u64
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Piece {
+    frag_idx: u32,
+    start: u32,
+    end: u32,
+    lines: u32,
+}
+
+pub fn Piece.len(p: Piece) -> u64 {
+    p.end.to_u64() - p.start.to_u64()
+}
+
+pub struct Node {
+    leaf: bool,
+    height: u8,
+    items: Vec<Piece>,
+    kids: Vec<u32>,
+    bytes: u64,
+    lines: u64,
+}
+
+pub struct Fragment {
+    id: FragmentId,
+    edit: EditId,
+    parent: Anchor,
+    lamport: u64,
+    text: str,
+}
+
+pub struct InsertOp {
+    pub id: FragmentId,
+    pub edit: EditId,
+    pub actor: u32,
+    pub seq: u64,
+    pub parent: Anchor,
+    pub text: str,
+    pub lamport: u64,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct DeleteTarget {
+    pub frag: FragmentId,
+    pub start: u32,
+    pub end: u32,
+}
+
+pub struct DeleteOp {
+    pub id: EditId,
+    pub actor: u32,
+    pub seq: u64,
+    pub lamport: u64,
+    pub version: VersionVector,
+    pub observed: KnownSet,
+    pub targets: Vec<DeleteTarget>,
+}
+
+@derive(Copy, std.Show)
+pub struct UndoChange {
+    pub edit: EditId,
+    pub count: u64,
+}
+
+pub struct UndoOp {
+    pub id: EditId,
+    pub actor: u32,
+    pub seq: u64,
+    pub lamport: u64,
+    pub changes: Vec<UndoChange>,
+}
+
+pub enum Op {
+    Insert { op: InsertOp },
+    Delete { op: DeleteOp },
+    Undo { op: UndoOp },
+}
+
+@derive(Copy, std.Show)
+pub struct UndoState {
+    count: u64,
+    lamport: u64,
+    actor: u32,
+    seq: u64,
+}
+
+pub struct Transaction {
+    pub id: TransactionId,
+    pub actor: u32,
+    pub edits: Vec<EditId>,
+    pub single: Option<EditId>,
+}
+
+pub struct Snapshot {
+    root: u32,
+    bytes: u64,
+    lines: u64,
+    version: VersionVector,
+}
+
+pub fn Snapshot.byte_len(s: Snapshot) -> u64 { s.bytes }
+
+pub fn Snapshot.line_count(s: Snapshot) -> u64 {
+    if s.bytes == 0u64 { 1u64 } else { s.lines + 1u64 }
+}
+
+pub fn Snapshot.version_vector(s: Snapshot) -> VersionVector {
+    s.version.clone()
+}
+
+@derive(Copy, std.Show)
+pub struct Stats {
+    pub fragments: u64,
+    pub deletes: u64,
+    pub nodes: u64,
+    pub bytes: u64,
+    pub lines: u64,
+    pub undo_records: u64,
+    pub tail_pieces: u64,
+}
+
+pub struct Children {
+    first: u32,
+    rest: Vec<u32>,
+}
+
+@derive(Copy)
+priv struct TargetRef {
+    delete: u32,
+    start: u32,
+    end: u32,
+}
+
+pub struct Doc {
+    actor: u32,
+    next_seq: u64,
+    lamport: u64,
+    version: VersionVector,
+    frags: Vec<Fragment>,
+    frag_index: Map<FragmentId, u32>,
+    children: Map<FragmentId, Children>,
+    roots: Vec<u32>,
+    target_index: Map<FragmentId, Vec<TargetRef>>,
+    last_frag: Option<u32>,
+    deletes: Vec<DeleteOp>,
+    undo_state: Map<EditId, UndoState>,
+    known: KnownSet,
+    undo_stack: Vec<Transaction>,
+    redo_stack: Vec<Transaction>,
+    outbox: Vec<Op>,
+    nodes: Vec<Node>,
+    root: u32,
+    tail: Vec<Piece>,
+    tail_bytes: u64,
+    tail_lines: u64,
+    placement_valid: bool,
+    place_start: Vec<u64>,
+    place_sub: Vec<u64>,
+    place_present: Vec<bool>,
+    place_own: Vec<u64>,
+    place_hidden: Vec<(u32, u32)>,
+    place_hidden_off: Vec<u32>,
+    place_hidden_len: Vec<u32>,
+    txn_open: bool,
+    txn_id: Option<TransactionId>,
+    txn_edits: Vec<EditId>,
+}
+
+// ---------------------------------------------------------------------------
+// B-tree helpers
+
+priv const EMPTY: u32 = 4294967295u32
+
+priv fn empty_node() -> Node {
+    Node { leaf: true, height: 1u8, items: [], kids: [], bytes: 0u64, lines: 0u64 }
+}
+
+priv fn leaf_node_totals(move items: Vec<Piece>, bytes: u64, lines: u64) -> Node {
+    Node { leaf: true, height: 1u8, items, kids: [], bytes, lines }
+}
+
+priv fn leaf_node(move items: Vec<Piece>) -> Node {
+    let b = 0u64
+    let l = 0u64
+    for p in items {
+        b += p.len()
+        l += p.lines.to_u64()
+    }
+    leaf_node_totals(move items, b, l)
+}
+
+priv fn internal_node_totals(
+    move kids: Vec<u32>,
+    bytes: u64,
+    lines: u64,
+    height: u8,
+) -> Node {
+    Node { leaf: false, height, items: [], kids, bytes, lines }
+}
+
+priv fn internal_node(nodes: Vec<Node>, move kids: Vec<u32>) -> Node {
+    let b = 0u64
+    let l = 0u64
+    for k in kids {
+        let n = nodes[k.to_u64()]
+        b += n.bytes
+        l += n.lines
+    }
+    let h = if kids.len() > 0u64 { nodes[kids[0u64].to_u64()].height + 1u8 } else { 1u8 }
+    internal_node_totals(move kids, b, l, h)
+}
+
+priv fn make_root_two(mut nodes: Vec<Node>, a: u32, b: u32) -> u32 {
+    let kids: Vec<u32> = Vec.with_capacity(2u64)
+    kids.push(a)
+    kids.push(b)
+    let bytes = nodes[a.to_u64()].bytes + nodes[b.to_u64()].bytes
+    let lines = nodes[a.to_u64()].lines + nodes[b.to_u64()].lines
+    let height = nodes[a.to_u64()].height + 1u8
+    nodes.push(internal_node_totals(move kids, bytes, lines, height))
+    (nodes.len() - 1u64).to_u32()
+}
+
+// Build a concrete tree root; returns EMPTY when there are no pieces.
+priv fn build_tree(mut nodes: Vec<Node>, move pieces: Vec<Piece>) -> u32 {
+    if pieces.len() == 0u64 {
+        return EMPTY
+    }
+    let level: Vec<u32> = []
+    let current: Vec<Piece> = Vec.with_capacity(LEAF_MAX)
+    let cur_bytes = 0u64
+    for p in pieces {
+        current.push(p)
+        cur_bytes += p.len()
+        if current.len() >= LEAF_MAX || cur_bytes >= LEAF_BYTES {
+            let batch = std.mem.take(mut current)
+            nodes.push(leaf_node(move batch))
+            level.push((nodes.len() - 1u64).to_u32())
+            current = Vec.with_capacity(LEAF_MAX)
+            cur_bytes = 0u64
+        }
+    }
+    if current.len() > 0u64 {
+        let batch = std.mem.take(mut current)
+        nodes.push(leaf_node(move batch))
+        level.push((nodes.len() - 1u64).to_u32())
+    }
+    let cur = level
+    while cur.len() > 1u64 {
+        let next: Vec<u32> = []
+        let group: Vec<u32> = Vec.with_capacity(INT_MAX)
+        for k in cur {
+            group.push(k)
+            if group.len() >= INT_MAX {
+                let batch = std.mem.take(mut group)
+                nodes.push(internal_node(nodes, move batch))
+                next.push((nodes.len() - 1u64).to_u32())
+                group = Vec.with_capacity(INT_MAX)
+            }
+        }
+        if group.len() > 0u64 {
+            let batch = std.mem.take(mut group)
+            nodes.push(internal_node(nodes, move batch))
+            next.push((nodes.len() - 1u64).to_u32())
+        }
+        cur = next
+    }
+    cur[0]
+}
+
+priv fn tree_from_pieces(mut nodes: Vec<Node>, move pieces: Vec<Piece>) -> u32 {
+    let root = build_tree(mut nodes, move pieces)
+    if root == EMPTY {
+        nodes.push(empty_node())
+        (nodes.len() - 1u64).to_u32()
+    } else {
+        root
+    }
+}
+
+priv fn concrete_root(mut nodes: Vec<Node>, root: u32) -> u32 {
+    if root == EMPTY {
+        nodes.push(empty_node())
+        (nodes.len() - 1u64).to_u32()
+    } else {
+        root
+    }
+}
+
+// Append one piece at the far right of the visible rope. Path-copies only the
+// right spine with exact-capacity vectors and incremental summaries.
+priv fn append_piece_to_tree(mut nodes: Vec<Node>, root: u32, p: Piece) -> u32 {
+    let path: [u32; 32] = [0u32; 32]
+    let depth = 0u64
+    let idx = root
+    loop {
+        assert depth < 32u64
+        path[depth] = idx
+        depth += 1u64
+        let n = nodes[idx.to_u64()]
+        if n.leaf {
+            break
+        }
+        idx = n.kids[n.kids.len() - 1u64]
+    }
+    let leaf_idx = path[depth - 1u64]
+    let old_leaf = nodes[leaf_idx.to_u64()]
+    let old_leaf_count = old_leaf.items.len()
+    let old_leaf_bytes = old_leaf.bytes
+    let old_leaf_lines = old_leaf.lines
+    let new_items: Vec<Piece> = Vec.with_capacity(old_leaf_count + 1u64)
+    new_items.append_copy(old_leaf.items)
+    new_items.push(p)
+    let new_bytes = old_leaf_bytes + p.len()
+    let new_lines = old_leaf_lines + p.lines.to_u64()
+    let split0 = new_items.len() > LEAF_MAX || new_bytes > LEAF_BYTES
+    let left_idx = 0u32
+    let right_idx = 0u32
+    let split = split0
+    if split {
+        let half = new_items.len() / 2u64
+        let left_items: Vec<Piece> = Vec.with_capacity(half)
+        let lb = 0u64
+        let ll = 0u64
+        let i = 0u64
+        while i < half {
+            let item = new_items[i]
+            left_items.push(item)
+            lb += item.len()
+            ll += item.lines.to_u64()
+            i += 1u64
+        }
+        let right_items: Vec<Piece> = Vec.with_capacity(new_items.len() - half)
+        let j = half
+        while j < new_items.len() {
+            right_items.push(new_items[j])
+            j += 1u64
+        }
+        nodes.push(leaf_node_totals(move left_items, lb, ll))
+        left_idx = (nodes.len() - 1u64).to_u32()
+        nodes.push(leaf_node_totals(move right_items, new_bytes - lb, new_lines - ll))
+        right_idx = (nodes.len() - 1u64).to_u32()
+    } else {
+        nodes.push(leaf_node_totals(move new_items, new_bytes, new_lines))
+        left_idx = (nodes.len() - 1u64).to_u32()
+    }
+    let at = depth - 1u64
+    while at > 0u64 {
+        at -= 1u64
+        let parent_idx = path[at]
+        let old_parent = nodes[parent_idx.to_u64()]
+        let old_kid_count = old_parent.kids.len()
+        let old_parent_bytes = old_parent.bytes
+        let old_parent_lines = old_parent.lines
+        let old_parent_height = old_parent.height
+        let replaced = old_parent.kids[old_kid_count - 1u64]
+        let rep_bytes = nodes[replaced.to_u64()].bytes
+        let rep_lines = nodes[replaced.to_u64()].lines
+        let new_kid_count = old_kid_count + (if split { 1u64 } else { 0u64 })
+        let new_kids: Vec<u32> = Vec.with_capacity(new_kid_count)
+        new_kids.append_copy(old_parent.kids)
+        new_kids.items.set(old_kid_count - 1u64, left_idx)
+        let add_bytes = if split { nodes[right_idx.to_u64()].bytes } else { 0u64 }
+        let add_lines = if split { nodes[right_idx.to_u64()].lines } else { 0u64 }
+        if split {
+            new_kids.push(right_idx)
+        }
+        let parent_bytes = old_parent_bytes - rep_bytes + nodes[left_idx.to_u64()].bytes + add_bytes
+        let parent_lines = old_parent_lines - rep_lines + nodes[left_idx.to_u64()].lines + add_lines
+        if new_kid_count > INT_MAX {
+            let half = new_kid_count / 2u64
+            let lkids: Vec<u32> = Vec.with_capacity(half)
+            let lb = 0u64
+            let ll = 0u64
+            let i = 0u64
+            while i < half {
+                let k = new_kids[i]
+                lkids.push(k)
+                lb += nodes[k.to_u64()].bytes
+                ll += nodes[k.to_u64()].lines
+                i += 1u64
+            }
+            let rkids: Vec<u32> = Vec.with_capacity(new_kid_count - half)
+            let rb = 0u64
+            let rl = 0u64
+            let j = half
+            while j < new_kid_count {
+                let k = new_kids[j]
+                rkids.push(k)
+                rb += nodes[k.to_u64()].bytes
+                rl += nodes[k.to_u64()].lines
+                j += 1u64
+            }
+            nodes.push(internal_node_totals(move lkids, lb, ll, old_parent_height))
+            left_idx = (nodes.len() - 1u64).to_u32()
+            nodes.push(internal_node_totals(move rkids, rb, rl, old_parent_height))
+            right_idx = (nodes.len() - 1u64).to_u32()
+            split = true
+        } else {
+            nodes.push(internal_node_totals(move new_kids, parent_bytes, parent_lines, old_parent_height))
+            left_idx = (nodes.len() - 1u64).to_u32()
+            split = false
+        }
+    }
+    if split {
+        make_root_two(mut nodes, left_idx, right_idx)
+    } else {
+        left_idx
+    }
+}
+
+// Merge two roots of equal height; returns either one node or two at that height.
+priv fn join_level(mut nodes: Vec<Node>, left: u32, right: u32) -> (u32, u32) {
+    let ln = nodes[left.to_u64()]
+    let rn = nodes[right.to_u64()]
+    if ln.leaf {
+        let total_count = ln.items.len() + rn.items.len()
+        let total_bytes = ln.bytes + rn.bytes
+        let total_lines = ln.lines + rn.lines
+        if total_count <= LEAF_MAX && total_bytes <= LEAF_BYTES {
+            let items: Vec<Piece> = Vec.with_capacity(total_count)
+            let i = 0u64
+            while i < ln.items.len() {
+                items.push(ln.items[i])
+                i += 1u64
+            }
+            let j = 0u64
+            while j < rn.items.len() {
+                items.push(rn.items[j])
+                j += 1u64
+            }
+            nodes.push(leaf_node_totals(move items, total_bytes, total_lines))
+            return ((nodes.len() - 1u64).to_u32(), EMPTY)
+        }
+        // Split combined items into two leaves near the midpoint while respecting caps.
+        let combined: Vec<Piece> = Vec.with_capacity(total_count)
+        let i = 0u64
+        while i < ln.items.len() {
+            combined.push(ln.items[i])
+            i += 1u64
+        }
+        let j = 0u64
+        while j < rn.items.len() {
+            combined.push(rn.items[j])
+            j += 1u64
+        }
+        let total_len = combined.len()
+        let left_target = total_len / 2u64
+        let split_at = 1u64
+        let best_diff = total_len
+        let lb0 = 0u64
+        let k = 1u64
+        while k < total_len {
+            let p = combined[k - 1u64]
+            lb0 += p.len()
+            let lcount = k
+            let rbytes = total_bytes - lb0
+            if lcount <= LEAF_MAX && lb0 <= LEAF_BYTES && total_len - k <= LEAF_MAX && rbytes <= LEAF_BYTES {
+                let diff = if lcount > left_target { lcount - left_target } else { left_target - lcount }
+                if diff < best_diff {
+                    best_diff = diff
+                    split_at = k
+                }
+            }
+            k += 1u64
+        }
+        let left_items: Vec<Piece> = Vec.with_capacity(split_at)
+        let lb = 0u64
+        let ll = 0u64
+        let x = 0u64
+        while x < split_at {
+            let p = combined[x]
+            left_items.push(p)
+            lb += p.len()
+            ll += p.lines.to_u64()
+            x += 1u64
+        }
+        let right_items: Vec<Piece> = Vec.with_capacity(total_len - split_at)
+        let y = split_at
+        while y < total_len {
+            right_items.push(combined[y])
+            y += 1u64
+        }
+        nodes.push(leaf_node_totals(move left_items, lb, ll))
+        let a = (nodes.len() - 1u64).to_u32()
+        nodes.push(leaf_node_totals(move right_items, total_bytes - lb, total_lines - ll))
+        let b = (nodes.len() - 1u64).to_u32()
+        return (a, b)
+    }
+    // Internal nodes at equal height.
+    let total_kids = ln.kids.len() + rn.kids.len()
+    let total_bytes = ln.bytes + rn.bytes
+    let total_lines = ln.lines + rn.lines
+    let height = ln.height
+    let kids: Vec<u32> = Vec.with_capacity(total_kids)
+    let i = 0u64
+    while i < ln.kids.len() {
+        kids.push(ln.kids[i])
+        i += 1u64
+    }
+    let j = 0u64
+    while j < rn.kids.len() {
+        kids.push(rn.kids[j])
+        j += 1u64
+    }
+    if total_kids <= INT_MAX {
+        nodes.push(internal_node_totals(move kids, total_bytes, total_lines, height))
+        return ((nodes.len() - 1u64).to_u32(), EMPTY)
+    }
+    let half = total_kids / 2u64
+    let lkids: Vec<u32> = Vec.with_capacity(half)
+    let lb = 0u64
+    let ll = 0u64
+    let x = 0u64
+    while x < half {
+        let k = kids[x]
+        lkids.push(k)
+        lb += nodes[k.to_u64()].bytes
+        ll += nodes[k.to_u64()].lines
+        x += 1u64
+    }
+    let rkids: Vec<u32> = Vec.with_capacity(total_kids - half)
+    let rb = 0u64
+    let rl = 0u64
+    let y = half
+    while y < total_kids {
+        let k = kids[y]
+        rkids.push(k)
+        rb += nodes[k.to_u64()].bytes
+        rl += nodes[k.to_u64()].lines
+        y += 1u64
+    }
+    nodes.push(internal_node_totals(move lkids, lb, ll, height))
+    let a = (nodes.len() - 1u64).to_u32()
+    nodes.push(internal_node_totals(move rkids, rb, rl, height))
+    let b = (nodes.len() - 1u64).to_u32()
+    (a, b)
+}
+
+// Attach short (lower height) after tall's rightmost subtree.
+priv fn insert_right(mut nodes: Vec<Node>, tall: u32, short: u32) -> (u32, u32) {
+    let th = nodes[tall.to_u64()].height
+    let sh = nodes[short.to_u64()].height
+    if th == sh {
+        return join_level(mut nodes, tall, short)
+    }
+    let old_len = nodes[tall.to_u64()].kids.len()
+    let last_kid = nodes[tall.to_u64()].kids[old_len - 1u64]
+    let old_bytes = nodes[tall.to_u64()].bytes
+    let old_lines = nodes[tall.to_u64()].lines
+    let height = nodes[tall.to_u64()].height
+    let last_bytes = nodes[last_kid.to_u64()].bytes
+    let last_lines = nodes[last_kid.to_u64()].lines
+    let (a, b) = insert_right(mut nodes, last_kid, short)
+    let extra = if b != EMPTY { 1u64 } else { 0u64 }
+    let new_kids: Vec<u32> = Vec.with_capacity(old_len + extra)
+    let i = 0u64
+    while i < old_len - 1u64 {
+        new_kids.push(nodes[tall.to_u64()].kids[i])
+        i += 1u64
+    }
+    new_kids.push(a)
+    if b != EMPTY {
+        new_kids.push(b)
+    }
+    let bytes = old_bytes - last_bytes + nodes[a.to_u64()].bytes + (if b != EMPTY { nodes[b.to_u64()].bytes } else { 0u64 })
+    let lines = old_lines - last_lines + nodes[a.to_u64()].lines + (if b != EMPTY { nodes[b.to_u64()].lines } else { 0u64 })
+    if new_kids.len() <= INT_MAX {
+        nodes.push(internal_node_totals(move new_kids, bytes, lines, height))
+        return ((nodes.len() - 1u64).to_u32(), EMPTY)
+    }
+    let half = new_kids.len() / 2u64
+    let lkids: Vec<u32> = Vec.with_capacity(half)
+    let lb = 0u64
+    let ll = 0u64
+    let x = 0u64
+    while x < half {
+        let k = new_kids[x]
+        lkids.push(k)
+        lb += nodes[k.to_u64()].bytes
+        ll += nodes[k.to_u64()].lines
+        x += 1u64
+    }
+    let rkids: Vec<u32> = Vec.with_capacity(new_kids.len() - half)
+    let rb = 0u64
+    let rl = 0u64
+    let y = half
+    while y < new_kids.len() {
+        let k = new_kids[y]
+        rkids.push(k)
+        rb += nodes[k.to_u64()].bytes
+        rl += nodes[k.to_u64()].lines
+        y += 1u64
+    }
+    nodes.push(internal_node_totals(move lkids, lb, ll, height))
+    let p1 = (nodes.len() - 1u64).to_u32()
+    nodes.push(internal_node_totals(move rkids, rb, rl, height))
+    let p2 = (nodes.len() - 1u64).to_u32()
+    (p1, p2)
+}
+
+// Attach short (lower height) before tall's leftmost subtree.
+priv fn insert_left(mut nodes: Vec<Node>, short: u32, tall: u32) -> (u32, u32) {
+    let sh = nodes[short.to_u64()].height
+    let th = nodes[tall.to_u64()].height
+    if sh == th {
+        return join_level(mut nodes, short, tall)
+    }
+    let old_len = nodes[tall.to_u64()].kids.len()
+    let first_kid = nodes[tall.to_u64()].kids[0u64]
+    let old_bytes = nodes[tall.to_u64()].bytes
+    let old_lines = nodes[tall.to_u64()].lines
+    let height = nodes[tall.to_u64()].height
+    let first_bytes = nodes[first_kid.to_u64()].bytes
+    let first_lines = nodes[first_kid.to_u64()].lines
+    let (a, b) = insert_left(mut nodes, short, first_kid)
+    let extra = if b != EMPTY { 1u64 } else { 0u64 }
+    let new_kids: Vec<u32> = Vec.with_capacity(old_len + extra)
+    new_kids.push(a)
+    if b != EMPTY {
+        new_kids.push(b)
+    }
+    let i = 1u64
+    while i < old_len {
+        new_kids.push(nodes[tall.to_u64()].kids[i])
+        i += 1u64
+    }
+    let bytes = old_bytes - first_bytes + nodes[a.to_u64()].bytes + (if b != EMPTY { nodes[b.to_u64()].bytes } else { 0u64 })
+    let lines = old_lines - first_lines + nodes[a.to_u64()].lines + (if b != EMPTY { nodes[b.to_u64()].lines } else { 0u64 })
+    if new_kids.len() <= INT_MAX {
+        nodes.push(internal_node_totals(move new_kids, bytes, lines, height))
+        return ((nodes.len() - 1u64).to_u32(), EMPTY)
+    }
+    let half = new_kids.len() / 2u64
+    let lkids: Vec<u32> = Vec.with_capacity(half)
+    let lb = 0u64
+    let ll = 0u64
+    let x = 0u64
+    while x < half {
+        let k = new_kids[x]
+        lkids.push(k)
+        lb += nodes[k.to_u64()].bytes
+        ll += nodes[k.to_u64()].lines
+        x += 1u64
+    }
+    let rkids: Vec<u32> = Vec.with_capacity(new_kids.len() - half)
+    let rb = 0u64
+    let rl = 0u64
+    let y = half
+    while y < new_kids.len() {
+        let k = new_kids[y]
+        rkids.push(k)
+        rb += nodes[k.to_u64()].bytes
+        rl += nodes[k.to_u64()].lines
+        y += 1u64
+    }
+    nodes.push(internal_node_totals(move lkids, lb, ll, height))
+    let p1 = (nodes.len() - 1u64).to_u32()
+    nodes.push(internal_node_totals(move rkids, rb, rl, height))
+    let p2 = (nodes.len() - 1u64).to_u32()
+    (p1, p2)
+}
+
+priv fn concat_nodes(mut nodes: Vec<Node>, left: u32, right: u32) -> u32 {
+    if left == EMPTY {
+        return right
+    }
+    if right == EMPTY {
+        return left
+    }
+    if nodes[left.to_u64()].leaf && nodes[left.to_u64()].bytes == 0u64 {
+        return right
+    }
+    if nodes[right.to_u64()].leaf && nodes[right.to_u64()].bytes == 0u64 {
+        return left
+    }
+    let lh = nodes[left.to_u64()].height
+    let rh = nodes[right.to_u64()].height
+    if lh == rh {
+        let (a, b) = join_level(mut nodes, left, right)
+        if b == EMPTY {
+            a
+        } else {
+            make_root_two(mut nodes, a, b)
+        }
+    } else if lh > rh {
+        let (a, b) = insert_right(mut nodes, left, right)
+        if b == EMPTY {
+            a
+        } else {
+            make_root_two(mut nodes, a, b)
+        }
+    } else {
+        let (a, b) = insert_left(mut nodes, left, right)
+        if b == EMPTY {
+            a
+        } else {
+            make_root_two(mut nodes, a, b)
+        }
+    }
+}
+
+// Split a tree at byte offset; EMPTY denotes an absent side.
+priv fn split_tree(mut nodes: Vec<Node>, frags: Vec<Fragment>, root: u32, offset: u64) -> (u32, u32) {
+    let root_bytes = nodes[root.to_u64()].bytes
+    if offset <= 0u64 {
+        return (EMPTY, root)
+    }
+    if offset >= root_bytes {
+        return (root, EMPTY)
+    }
+    let is_leaf = nodes[root.to_u64()].leaf
+    if is_leaf {
+        let node = nodes[root.to_u64()]
+        let left_items: Vec<Piece> = Vec.with_capacity(node.items.len())
+        let right_items: Vec<Piece> = Vec.with_capacity(node.items.len())
+        let rem = offset
+        let i = 0u64
+        while i < node.items.len() {
+            let p = node.items[i]
+            let plen = p.len()
+            if rem == 0u64 {
+                right_items.push(p)
+            } else if rem >= plen {
+                left_items.push(p)
+                rem -= plen
+            } else {
+                let f = frags[p.frag_idx.to_u64()]
+                let cut = p.start.to_u64() + rem
+                let ll = count_lines(f.text, p.start.to_u64(), cut)
+                left_items.push(Piece {
+                    frag_idx: p.frag_idx,
+                    start: p.start,
+                    end: cut.to_u32(),
+                    lines: ll.to_u32(),
+                })
+                right_items.push(Piece {
+                    frag_idx: p.frag_idx,
+                    start: cut.to_u32(),
+                    end: p.end,
+                    lines: (p.lines.to_u64() - ll).to_u32(),
+                })
+                rem = 0u64
+            }
+            i += 1u64
+        }
+        let li = if left_items.len() == 0u64 {
+            EMPTY
+        } else {
+            nodes.push(leaf_node(move left_items))
+            (nodes.len() - 1u64).to_u32()
+        }
+        let ri = if right_items.len() == 0u64 {
+            EMPTY
+        } else {
+            nodes.push(leaf_node(move right_items))
+            (nodes.len() - 1u64).to_u32()
+        }
+        return (li, ri)
+    }
+    let kids = nodes[root.to_u64()].kids.clone()
+    let left_kids: Vec<u32> = Vec.with_capacity(kids.len() + 1u64)
+    let right_kids: Vec<u32> = Vec.with_capacity(kids.len() + 1u64)
+    let cum = 0u64
+    let i = 0u64
+    let done = false
+    while i < kids.len() && !done {
+        let k = kids[i]
+        let kb = nodes[k.to_u64()].bytes
+        if offset == cum {
+            let j = i
+            while j < kids.len() {
+                right_kids.push(kids[j])
+                j += 1u64
+            }
+            done = true
+        } else if offset == cum + kb {
+            left_kids.push(k)
+            let j = i + 1u64
+            while j < kids.len() {
+                right_kids.push(kids[j])
+                j += 1u64
+            }
+            done = true
+        } else if offset < cum + kb {
+            let (lk, rk) = split_tree(mut nodes, frags, k, offset - cum)
+            if lk != EMPTY {
+                left_kids.push(lk)
+            }
+            if rk != EMPTY {
+                right_kids.push(rk)
+            }
+            let j = i + 1u64
+            while j < kids.len() {
+                right_kids.push(kids[j])
+                j += 1u64
+            }
+            done = true
+        } else {
+            left_kids.push(k)
+        }
+        cum += kb
+        i += 1u64
+    }
+    let li = if left_kids.len() == 0u64 {
+        EMPTY
+    } else {
+        nodes.push(internal_node(nodes, move left_kids))
+        (nodes.len() - 1u64).to_u32()
+    }
+    let ri = if right_kids.len() == 0u64 {
+        EMPTY
+    } else {
+        nodes.push(internal_node(nodes, move right_kids))
+        (nodes.len() - 1u64).to_u32()
+    }
+    (li, ri)
+}
+
+priv fn collapse_root(nodes: Vec<Node>, root: u32) -> u32 {
+    let r = root
+    loop {
+        if r == EMPTY {
+            return EMPTY
+        }
+        let n = nodes[r.to_u64()]
+        if !n.leaf && n.kids.len() == 1u64 {
+            r = n.kids[0u64]
+        } else {
+            return r
+        }
+    }
+}
+
+priv fn split_root(mut nodes: Vec<Node>, frags: Vec<Fragment>, root: u32, offset: u64) -> (u32, u32) {
+    let (l, r) = split_tree(mut nodes, frags, root, offset)
+    (collapse_root(nodes, l), collapse_root(nodes, r))
+}
+
+priv fn splice_tree(
+    mut nodes: Vec<Node>,
+    frags: Vec<Fragment>,
+    root: u32,
+    start: u64,
+    end: u64,
+    move new_pieces: Vec<Piece>,
+) -> u32 {
+    let total = nodes[root.to_u64()].bytes
+    let lo = umin(start, total)
+    let hi = umin(umax(start, end), total)
+    let (left, rest) = split_root(mut nodes, frags, root, lo)
+    let right = if hi > lo && rest != EMPTY {
+        let (mid, r) = split_root(mut nodes, frags, rest, hi - lo)
+        let _ = mid
+        r
+    } else {
+        rest
+    }
+    let mid = build_tree(mut nodes, move new_pieces)
+    let a = concat_nodes(mut nodes, left, mid)
+    let b = concat_nodes(mut nodes, a, right)
+    concrete_root(mut nodes, b)
+}
+
+priv fn pieces_for_text(frag_idx: u32, text: str) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let off = 0u64
+    let tlen = text.len()
+    while off < tlen {
+        let end = umin(off + PIECE_CHUNK, tlen)
+        let lines = count_lines(text, off, end)
+        out.push(Piece { frag_idx, start: off.to_u32(), end: end.to_u32(), lines: lines.to_u32() })
+        off = end
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Fragment ordering and visibility
+
+priv fn frag_priority_before(frags: Vec<Fragment>, a: u32, b: u32) -> bool {
+    let fa = frags[a.to_u64()]
+    let fb = frags[b.to_u64()]
+    if fa.lamport != fb.lamport {
+        fa.lamport > fb.lamport
+    } else if fa.id.actor != fb.id.actor {
+        fa.id.actor > fb.id.actor
+    } else {
+        fa.id.seq > fb.id.seq
+    }
+}
+
+priv fn child_before(frags: Vec<Fragment>, a: u32, b: u32) -> bool {
+    let oa = frags[a.to_u64()].parent.offset
+    let ob = frags[b.to_u64()].parent.offset
+    if oa != ob {
+        oa < ob
+    } else {
+        frag_priority_before(frags, a, b)
+    }
+}
+
+priv fn sort_children(frags: Vec<Fragment>, move out: Vec<u32>) -> Vec<u32> {
+    let i = 1u64
+    while i < out.len() {
+        let x = out[i]
+        let j = i
+        while j > 0u64 {
+            let prev = out[j - 1u64]
+            if child_before(frags, x, prev) {
+                out.items.set(j, prev)
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        out.items.set(j, x)
+        i += 1u64
+    }
+    out
+}
+
+pub fn Children.count(c: Children) -> u64 {
+    1u64 + c.rest.len()
+}
+
+pub fn Children.at(c: Children, i: u64) -> u32 {
+    if i == 0u64 {
+        c.first
+    } else {
+        c.rest[i - 1u64]
+    }
+}
+
+pub fn Children.items(c: Children) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(c.count())
+    out.push(c.first)
+    for k in c.rest {
+        out.push(k)
+    }
+    out
+}
+
+priv fn child_count(doc: Doc, frag_idx: u32) -> u64 {
+    let pid = doc.frags[frag_idx.to_u64()].id
+    if doc.children.get_view(pid) is .Some(kids) {
+        kids.count()
+    } else {
+        0u64
+    }
+}
+
+priv fn child_at(doc: Doc, frag_idx: u32, i: u64) -> u32 {
+    let pid = doc.frags[frag_idx.to_u64()].id
+    if doc.children.get_view(pid) is .Some(kids) {
+        kids.at(i)
+    } else {
+        0u32
+    }
+}
+
+priv fn edit_undone(undo_state: Map<EditId, UndoState>, edit: EditId) -> bool {
+    if undo_state.get_view(edit) is .Some(s) {
+        s.count % 2u64 == 1u64
+    } else {
+        false
+    }
+}
+
+priv fn count_lines(text: str, start: u64, end: u64) -> u64 {
+    if end <= start {
+        return 0u64
+    }
+    let b: [u8] = text
+    if end - start < 32u64 {
+        let n = 0u64
+        let i = start
+        while i < end {
+            if b[i] == 10u8 {
+                n += 1u64
+            }
+            i += 1u64
+        }
+        return n
+    }
+    std.bytes.count_byte(b[start..end], 10u8)
+}
+
+priv fn merge_intervals(move out: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    if out.len() <= 1u64 {
+        return out
+    }
+    let i = 1u64
+    while i < out.len() {
+        let x = out[i]
+        let j = i
+        while j > 0u64 {
+            let prev = out[j - 1u64]
+            if prev.0 > x.0 || (prev.0 == x.0 && prev.1 > x.1) {
+                out.items.set(j, prev)
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        out.items.set(j, x)
+        i += 1u64
+    }
+    let w = 1u64
+    let k = 1u64
+    while k < out.len() {
+        let r = out[k]
+        let prev = out[w - 1u64]
+        if r.0 <= prev.1 {
+            out.items.set(w - 1u64, (prev.0, if prev.1 > r.1 { prev.1 } else { r.1 }))
+        } else {
+            out.items.set(w, r)
+            w += 1u64
+        }
+        k += 1u64
+    }
+    out.truncate(w)
+    out
+}
+
+// Hidden byte intervals of one fragment from active deletes that saw it.
+priv fn collect_del_intervals(doc: Doc, frag: Fragment) -> Vec<(u32, u32)> {
+    if doc.deletes.len() == 0u64 {
+        return []
+    }
+    let out: Vec<(u32, u32)> = []
+    let flen = frag.text.len()
+    if doc.target_index.get_view(frag.id) is .Some(refs) {
+        let i = 0u64
+        let n = refs.len()
+        while i < n {
+            let tr = refs[i]
+            let del = doc.deletes[tr.delete.to_u64()]
+            let active = if doc.undo_state.is_empty() {
+                true
+            } else {
+                !edit_undone(doc.undo_state, del.id)
+            }
+            if active && del.observed.has(frag.id.actor, frag.id.seq) {
+                let sp = umin(tr.start.to_u64(), flen)
+                let ep = umin(tr.end.to_u64(), flen)
+                if sp < ep {
+                    out.push((sp.to_u32(), ep.to_u32()))
+                }
+            }
+            i += 1u64
+        }
+    }
+    if out.len() > 1u64 {
+        merge_intervals(move out)
+    } else {
+        out
+    }
+}
+
+priv fn emit_visible_range(
+    doc: Doc,
+    frag_idx: u32,
+    intervals: Vec<(u32, u32)>,
+    from0: u64,
+    to0: u64,
+    mut out: Vec<Piece>,
+) {
+    let frag = doc.frags[frag_idx.to_u64()]
+    let flen = frag.text.len()
+    let from = umin(from0, flen)
+    let to = umin(to0, flen)
+    let p = from
+    while p < to {
+        let hidden_to = p
+        for iv in intervals {
+            let s = iv.0.to_u64()
+            let e = iv.1.to_u64()
+            if p >= s && p < e {
+                hidden_to = umin(e, to)
+                break
+            }
+        }
+        if hidden_to > p {
+            p = hidden_to
+        } else {
+            let next = umin(p + PIECE_CHUNK, to)
+            let stop = next
+            for iv in intervals {
+                let s = iv.0.to_u64()
+                if s > p && s < stop {
+                    stop = s
+                }
+            }
+            let lines = count_lines(frag.text, p, stop)
+            out.push(Piece { frag_idx, start: p.to_u32(), end: stop.to_u32(), lines: lines.to_u32() })
+            p = stop
+        }
+    }
+}
+
+priv struct EmitFrame {
+    frag: u32,
+    next: u64,
+    pos: u64,
+    intervals: Vec<(u32, u32)>,
+    undone: bool,
+}
+
+priv fn make_emit_frame(doc: Doc, frag_idx: u32) -> EmitFrame {
+    let frag = doc.frags[frag_idx.to_u64()]
+    EmitFrame {
+        frag: frag_idx,
+        next: 0u64,
+        pos: 0u64,
+        intervals: collect_del_intervals(doc, frag),
+        undone: if doc.undo_state.is_empty() {
+            false
+        } else {
+            edit_undone(doc.undo_state, frag.edit)
+        },
+    }
+}
+
+// Iterative DFS emission of visible pieces (no recursion depth limit).
+priv fn emit_all_pieces(doc: Doc) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let stack: Vec<EmitFrame> = []
+    let ri = doc.roots.len()
+    while ri > 0u64 {
+        ri -= 1u64
+        stack.push(make_emit_frame(doc, doc.roots[ri]))
+    }
+    while stack.len() > 0u64 {
+        let frame = match stack.try_pop() {
+            .Some(f) => f,
+            .None => break,
+        }
+        let frag = doc.frags[frame.frag.to_u64()]
+        let flen = frag.text.len()
+        let kid_count = child_count(doc, frame.frag)
+        if frame.next < kid_count {
+            let kid = child_at(doc, frame.frag, frame.next)
+            let off = umin(doc.frags[kid.to_u64()].parent.offset.to_u64(), flen)
+            if off > frame.pos && !frame.undone {
+                emit_visible_range(doc, frame.frag, frame.intervals, frame.pos, off, mut out)
+            }
+            let pos = if off > frame.pos { off } else { frame.pos }
+            let next = frame.next + 1u64
+            let parent_frame = EmitFrame {
+                frag: frame.frag,
+                next,
+                pos,
+                intervals: frame.intervals,
+                undone: frame.undone,
+            }
+            stack.push(parent_frame)
+            stack.push(make_emit_frame(doc, kid))
+        } else {
+            if frame.pos < flen && !frame.undone {
+                emit_visible_range(doc, frame.frag, frame.intervals, frame.pos, flen, mut out)
+            }
+        }
+    }
+    out
+}
+
+priv fn last_in_fragment(doc: Doc, start: u32) -> u32 {
+    let idx = start
+    loop {
+        let frag = doc.frags[idx.to_u64()]
+        let flen = frag.text.len()
+        let next: Option<u32> = .None
+        let pid = frag.id
+        if doc.children.get_view(pid) is .Some(kids) {
+            let i = 0u64
+            let n = kids.count()
+            while i < n {
+                let k = kids.at(i)
+                let off = umin(doc.frags[k.to_u64()].parent.offset.to_u64(), flen)
+                if off == flen {
+                    next = .Some(k)
+                }
+                i += 1u64
+            }
+        }
+        if next is .Some(k) {
+            idx = k
+        } else {
+            return idx
+        }
+    }
+}
+
+priv fn compute_last_fragment(doc: Doc) -> Option<u32> {
+    if doc.roots.len() == 0u64 {
+        .None
+    } else {
+        .Some(last_in_fragment(doc, doc.roots[doc.roots.len() - 1u64]))
+    }
+}
+
+priv fn rebuild(mut d: Doc) {
+    let pieces = emit_all_pieces(d)
+    d.last_frag = compute_last_fragment(d)
+    d.root = tree_from_pieces(mut d.nodes, move pieces)
+    d.tail = []
+    d.tail_bytes = 0u64
+    d.tail_lines = 0u64
+}
+
+priv fn flush_tail(mut d: Doc) {
+    if d.tail.len() == 0u64 {
+        return
+    }
+    let pieces = std.mem.take(mut d.tail)
+    let tail_root = build_tree(mut d.nodes, move pieces)
+    if tail_root != EMPTY {
+        if d.nodes[d.root.to_u64()].bytes == 0u64 {
+            d.root = tail_root
+        } else {
+            d.root = concat_nodes(mut d.nodes, d.root, tail_root)
+        }
+    }
+    d.tail_bytes = 0u64
+    d.tail_lines = 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Constructors and local indexes
+
+pub fn Doc.new(actor: u32) -> Doc {
+    let nodes: Vec<Node> = [empty_node()]
+    Doc {
+        actor,
+        next_seq: 1u64,
+        lamport: 1u64,
+        version: VersionVector.new(),
+        frags: [],
+        frag_index: Map.new(),
+        children: Map.new(),
+        roots: [],
+        target_index: Map.new(),
+        last_frag: .None,
+        deletes: [],
+        undo_state: Map.new(),
+        known: KnownSet.new(),
+        undo_stack: [],
+        redo_stack: [],
+        outbox: [],
+        nodes,
+        root: 0u32,
+        tail: [],
+        tail_bytes: 0u64,
+        tail_lines: 0u64,
+        placement_valid: false,
+        place_start: [],
+        place_sub: [],
+        place_present: [],
+        place_own: [],
+        place_hidden: [],
+        place_hidden_off: [],
+        place_hidden_len: [],
+        txn_open: false,
+        txn_id: .None,
+        txn_edits: [],
+    }
+}
+
+// Consuming constructor: takes ownership of the initial text fragment.
+pub fn Doc.from_text(actor: u32, move text: str) -> Doc {
+    let d = Doc.new(actor)
+    if text.len() > 0u64 {
+        let id = FragmentId { actor: 0u32, seq: 1u64 }
+        let edit = EditId { actor: 0u32, seq: 1u64 }
+        let parent = Anchor.root()
+        let idx = d.frags.len().to_u32()
+        d.frags.push(Fragment { id, edit, parent, lamport: 1u64, text })
+        d.frag_index.insert(id, idx)
+        d.roots.push(idx)
+        let _ = accept_id(mut d, 0u32, 1u64)
+        if actor == 0u32 {
+            d.next_seq = 2u64
+        }
+        rebuild(mut d)
+    }
+    d
+}
+
+pub fn Doc.new_from_text(actor: u32, text: str) -> Doc {
+    Doc.from_text(actor, text.clone())
+}
+
+priv fn accept_id(mut d: Doc, actor: u32, seq: u64) -> bool {
+    if !d.known.insert(actor, seq) {
+        return false
+    }
+    d.placement_valid = false
+    let pref = d.known.prefix(actor)
+    if pref > d.version.get(actor) {
+        d.version.set(actor, pref)
+    }
+    true
+}
+
+priv fn add_fragment(mut d: Doc, move frag: Fragment) -> u32 {
+    let idx = d.frags.len().to_u32()
+    let id = frag.id
+    let parent = frag.parent
+    d.frags.push(frag)
+    d.frag_index.insert(id, idx)
+    if parent.frag is .Some(pid) {
+        match d.children.lookup(pid) {
+            .Some(kids) => {
+                let list = kids.items()
+                list.push(idx)
+                let sorted = sort_children(d.frags, move list)
+                let first = sorted[0u64]
+                let rest: Vec<u32> = Vec.with_capacity(sorted.len() - 1u64)
+                let si = 1u64
+                while si < sorted.len() {
+                    rest.push(sorted[si])
+                    si += 1u64
+                }
+                d.children.insert(pid, Children { first, rest })
+            }
+            .None => {
+                d.children.insert(pid, Children { first: idx, rest: [] })
+            }
+        }
+    } else {
+        if d.roots.len() == 0u64 {
+            d.roots.push(idx)
+        } else {
+            let roots = d.roots.clone()
+            roots.push(idx)
+            let sorted = sort_children(d.frags, move roots)
+            d.roots = sorted
+        }
+    }
+    idx
+}
+
+// ---------------------------------------------------------------------------
+// Op validation and apply
+
+priv fn valid_insert(op: InsertOp) -> bool {
+    if op.seq == 0u64 || op.lamport == 0u64 {
+        return false
+    }
+    if op.id.actor != op.actor || op.id.seq != op.seq {
+        return false
+    }
+    if op.edit.actor != op.actor || op.edit.seq != op.seq {
+        return false
+    }
+    if op.parent.frag is .Some(fid) {
+        if fid.seq == 0u64 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_delete(op: DeleteOp) -> bool {
+    if op.seq == 0u64 || op.lamport == 0u64 {
+        return false
+    }
+    if op.id.actor != op.actor || op.id.seq != op.seq {
+        return false
+    }
+    for t in op.targets {
+        if t.start >= t.end {
+            return false
+        }
+        if !op.observed.has(t.frag.actor, t.frag.seq) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_undo(op: UndoOp) -> bool {
+    if op.seq == 0u64 || op.lamport == 0u64 {
+        return false
+    }
+    if op.id.actor != op.actor || op.id.seq != op.seq {
+        return false
+    }
+    if op.changes.len() > 8u64 {
+        let seen_edits: Set<EditId> = Set.with_capacity(op.changes.len())
+        for ch in op.changes {
+            if ch.edit.actor != op.actor {
+                return false
+            }
+            if !seen_edits.insert(ch.edit) {
+                return false
+            }
+        }
+    } else {
+        let seen_edits: Vec<EditId> = []
+        for ch in op.changes {
+            if ch.edit.actor != op.actor {
+                return false
+            }
+            if seen_edits.contains(ch.edit) {
+                return false
+            }
+            seen_edits.push(ch.edit)
+        }
+    }
+    true
+}
+
+pub fn valid_op(op: Op) -> bool {
+    match op {
+        .Insert { op: ins } => valid_insert(ins),
+        .Delete { op: del } => valid_delete(del),
+        .Undo { op: und } => valid_undo(und),
+    }
+}
+
+priv fn apply_insert_state(mut d: Doc, op: InsertOp) -> bool {
+    if !valid_insert(op) {
+        return false
+    }
+    if !accept_id(mut d, op.id.actor, op.id.seq) {
+        return false
+    }
+    let edit = EditId { actor: op.id.actor, seq: op.id.seq }
+    let frag = Fragment {
+        id: op.id,
+        edit,
+        parent: op.parent,
+        lamport: op.lamport,
+        text: op.text.clone(),
+    }
+    let _ = add_fragment(mut d, frag)
+    d.lamport = umax(d.lamport, op.lamport)
+    true
+}
+
+priv fn apply_delete_state(mut d: Doc, op: DeleteOp) -> bool {
+    if !valid_delete(op) {
+        return false
+    }
+    if !accept_id(mut d, op.id.actor, op.id.seq) {
+        return false
+    }
+    let del_idx = d.deletes.len().to_u32()
+    d.deletes.push(op.clone())
+    for t in op.targets {
+        d.target_index.push_entry(t.frag, TargetRef {
+            delete: del_idx,
+            start: t.start,
+            end: t.end,
+        })
+    }
+    d.lamport = umax(d.lamport, op.lamport)
+    true
+}
+
+priv fn apply_undo_state(mut d: Doc, op: UndoOp) -> bool {
+    if !valid_undo(op) {
+        return false
+    }
+    if !accept_id(mut d, op.id.actor, op.id.seq) {
+        return false
+    }
+    d.lamport = umax(d.lamport, op.lamport)
+    for ch in op.changes {
+        let take = match d.undo_state.get_view(ch.edit) {
+            .Some(s) => op.lamport > s.lamport
+                || (op.lamport == s.lamport && op.actor > s.actor)
+                || (op.lamport == s.lamport && op.actor == s.actor && op.seq >= s.seq),
+            .None => true,
+        }
+        if take {
+            d.undo_state.insert(ch.edit, UndoState {
+                count: ch.count,
+                lamport: op.lamport,
+                actor: op.actor,
+                seq: op.seq,
+            })
+        }
+    }
+    true
+}
+
+pub fn Doc.apply_insert(mut d: Doc, op: InsertOp) -> bool {
+    if apply_insert_state(mut d, op) {
+        rebuild(mut d)
+        true
+    } else {
+        false
+    }
+}
+
+pub fn Doc.apply_delete(mut d: Doc, op: DeleteOp) -> bool {
+    if apply_delete_state(mut d, op) {
+        rebuild(mut d)
+        true
+    } else {
+        false
+    }
+}
+
+pub fn Doc.apply_undo(mut d: Doc, op: UndoOp) -> bool {
+    if apply_undo_state(mut d, op) {
+        rebuild(mut d)
+        true
+    } else {
+        false
+    }
+}
+
+pub fn Doc.apply_remote(mut d: Doc, op: Op) -> bool {
+    match op {
+        .Insert { op: ins } => d.apply_insert(ins),
+        .Delete { op: del } => d.apply_delete(del),
+        .Undo { op: und } => d.apply_undo(und),
+    }
+}
+
+pub fn Doc.apply_remote_ops(mut d: Doc, ops: Vec<Op>) -> u64 {
+    let applied = 0u64
+    for op in ops {
+        let ok = match op {
+            .Insert { op: ins } => apply_insert_state(mut d, ins),
+            .Delete { op: del } => apply_delete_state(mut d, del),
+            .Undo { op: und } => apply_undo_state(mut d, und),
+        }
+        if ok {
+            applied += 1u64
+        }
+    }
+    if applied > 0u64 {
+        rebuild(mut d)
+    }
+    applied
+}
+
+// Validate the whole batch before applying any op; duplicate ids are
+// idempotent and skipped, malformed ops reject the transaction.
+pub fn Doc.apply_transaction(mut d: Doc, ops: Vec<Op>) -> bool {
+    for op in ops {
+        if !valid_op(op) {
+            return false
+        }
+    }
+    let applied = 0u64
+    for op in ops {
+        let ok = match op {
+            .Insert { op: ins } => apply_insert_state(mut d, ins),
+            .Delete { op: del } => apply_delete_state(mut d, del),
+            .Undo { op: und } => apply_undo_state(mut d, und),
+        }
+        if ok {
+            applied += 1u64
+        }
+    }
+    if applied > 0u64 {
+        rebuild(mut d)
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Local edits, transactions, undo/redo, outbox
+
+priv fn record_edit(mut d: Doc, edit: EditId) {
+    if d.txn_open {
+        if d.txn_edits.len() == 0u64 {
+            d.redo_stack.clear()
+        }
+        if d.txn_id is .None {
+            d.txn_id = .Some(TransactionId { actor: edit.actor, seq: edit.seq })
+        }
+        d.txn_edits.push(edit)
+    } else {
+        d.redo_stack.clear()
+        let id = TransactionId { actor: edit.actor, seq: edit.seq }
+        d.undo_stack.push(Transaction { id, actor: d.actor, edits: [], single: .Some(edit) })
+    }
+}
+
+pub fn Doc.append_local(mut d: Doc, text: str) -> InsertOp {
+    let seq = d.next_seq
+    d.next_seq += 1u64
+    d.lamport += 1u64
+    let id = FragmentId { actor: d.actor, seq }
+    let edit = EditId { actor: d.actor, seq }
+    let _ = accept_id(mut d, d.actor, seq)
+    let parent = if d.last_frag is .Some(idx) {
+        let f = d.frags[idx.to_u64()]
+        Anchor { frag: .Some(f.id), offset: f.text.len().to_u32(), bias_right: true }
+    } else {
+        Anchor.root()
+    }
+    let op = InsertOp {
+        id,
+        edit,
+        actor: d.actor,
+        seq,
+        parent,
+        text: text.clone(),
+        lamport: d.lamport,
+    }
+    let frag = Fragment { id, edit, parent, lamport: d.lamport, text: text.clone() }
+    let idx = add_fragment(mut d, frag)
+    if text.len() > 0u64 {
+        let off = 0u64
+        let tlen = text.len()
+        while off < tlen {
+            let end = umin(off + PIECE_CHUNK, tlen)
+            let lines = count_lines(text, off, end)
+            let piece = Piece {
+                frag_idx: idx,
+                start: off.to_u32(),
+                end: end.to_u32(),
+                lines: lines.to_u32(),
+            }
+            d.tail.push(piece)
+            d.tail_bytes += piece.len()
+            d.tail_lines += lines
+            off = end
+        }
+    }
+    d.last_frag = .Some(idx)
+    d.lamport = umax(d.lamport, op.lamport)
+    record_edit(mut d, edit)
+    d.outbox.push(Op.Insert { op: op.clone() })
+    op
+}
+
+pub fn Doc.insert_local(mut d: Doc, offset: u64, text: str) -> InsertOp {
+    if offset >= d.byte_len() {
+        return d.append_local(text)
+    }
+    let seq = d.next_seq
+    d.next_seq += 1u64
+    d.lamport += 1u64
+    flush_tail(mut d)
+    let id = FragmentId { actor: d.actor, seq }
+    let edit = EditId { actor: d.actor, seq }
+    let _ = accept_id(mut d, d.actor, seq)
+    let parent = locate_anchor(d, offset, true)
+    let op = InsertOp {
+        id,
+        edit,
+        actor: d.actor,
+        seq,
+        parent,
+        text: text.clone(),
+        lamport: d.lamport,
+    }
+    let frag = Fragment { id, edit, parent, lamport: d.lamport, text: text.clone() }
+    let idx = add_fragment(mut d, frag)
+    let pieces = pieces_for_text(idx, text)
+    if pieces.len() > 0u64 {
+        d.root = splice_tree(mut d.nodes, d.frags, d.root, offset, offset, move pieces)
+    }
+    record_edit(mut d, edit)
+    d.outbox.push(Op.Insert { op: op.clone() })
+    op
+}
+
+pub fn Doc.delete_local(mut d: Doc, start: u64, end: u64) -> DeleteOp {
+    flush_tail(mut d)
+    let seq = d.next_seq
+    d.next_seq += 1u64
+    d.lamport += 1u64
+    let id = EditId { actor: d.actor, seq }
+    let version = d.version.clone()
+    let observed = d.known.clone()
+    let lo = umin(start, end)
+    let hi = umax(start, end)
+    let targets = collect_delete_targets(d, lo, hi)
+    let op = DeleteOp { id, actor: d.actor, seq, lamport: d.lamport, version, observed, targets }
+    let _ = apply_delete_state(mut d, op)
+    let empty_pieces: Vec<Piece> = []
+    d.root = splice_tree(mut d.nodes, d.frags, d.root, lo, hi, move empty_pieces)
+    record_edit(mut d, id)
+    d.outbox.push(Op.Delete { op: op.clone() })
+    op
+}
+
+pub fn Doc.begin_transaction(mut d: Doc) -> bool {
+    if d.txn_open {
+        return false
+    }
+    d.txn_open = true
+    d.txn_id = .None
+    d.txn_edits.clear()
+    true
+}
+
+pub fn Doc.in_transaction(d: Doc) -> bool {
+    d.txn_open
+}
+
+pub fn Doc.commit_transaction(mut d: Doc) -> bool {
+    if !d.txn_open {
+        return false
+    }
+    let edits = std.mem.take(mut d.txn_edits)
+    let id = match d.txn_id {
+        .Some(t) => t,
+        .None => TransactionId { actor: d.actor, seq: 0u64 },
+    }
+    d.txn_open = false
+    d.txn_id = .None
+    if edits.len() == 0u64 {
+        return false
+    }
+    d.undo_stack.push(Transaction { id, actor: d.actor, edits, single: .None })
+    true
+}
+
+pub fn Doc.abort_transaction(mut d: Doc) -> bool {
+    if !d.txn_open {
+        return false
+    }
+    let edits = std.mem.take(mut d.txn_edits)
+    d.txn_open = false
+    d.txn_id = .None
+    if edits.len() == 0u64 {
+        return true
+    }
+    let seq = d.next_seq
+    d.next_seq += 1u64
+    d.lamport += 1u64
+    let changes: Vec<UndoChange> = Vec.with_capacity(edits.len())
+    for edit in edits {
+        let cur = match d.undo_state.get_view(edit) {
+            .Some(s) => s.count,
+            .None => 0u64,
+        }
+        changes.push(UndoChange { edit, count: cur + 1u64 })
+    }
+    let op = UndoOp { id: EditId { actor: d.actor, seq }, actor: d.actor, seq, lamport: d.lamport, changes }
+    let _ = apply_undo_state(mut d, op)
+    rebuild(mut d)
+    d.outbox.push(Op.Undo { op })
+    true
+}
+
+pub fn Doc.undo(mut d: Doc) -> bool {
+    if d.txn_open || d.undo_stack.len() == 0u64 {
+        return false
+    }
+    let txn = match d.undo_stack.try_pop() {
+        .Some(t) => t,
+        .None => return false,
+    }
+    let seq = d.next_seq
+    d.next_seq += 1u64
+    d.lamport += 1u64
+    let changes: Vec<UndoChange> = Vec.with_capacity(txn.edits.len() + (if txn.single is .Some(_) { 1u64 } else { 0u64 }))
+    if txn.single is .Some(edit) {
+        let cur = match d.undo_state.get_view(edit) {
+            .Some(s) => s.count,
+            .None => 0u64,
+        }
+        changes.push(UndoChange { edit, count: cur + 1u64 })
+    }
+    for edit in txn.edits {
+        let cur = match d.undo_state.get_view(edit) {
+            .Some(s) => s.count,
+            .None => 0u64,
+        }
+        changes.push(UndoChange { edit, count: cur + 1u64 })
+    }
+    let op = UndoOp { id: EditId { actor: d.actor, seq }, actor: d.actor, seq, lamport: d.lamport, changes }
+    let _ = apply_undo_state(mut d, op)
+    rebuild(mut d)
+    d.redo_stack.push(txn)
+    d.outbox.push(Op.Undo { op })
+    true
+}
+
+pub fn Doc.redo(mut d: Doc) -> bool {
+    if d.txn_open || d.redo_stack.len() == 0u64 {
+        return false
+    }
+    let txn = match d.redo_stack.try_pop() {
+        .Some(t) => t,
+        .None => return false,
+    }
+    let seq = d.next_seq
+    d.next_seq += 1u64
+    d.lamport += 1u64
+    let changes: Vec<UndoChange> = Vec.with_capacity(txn.edits.len() + (if txn.single is .Some(_) { 1u64 } else { 0u64 }))
+    if txn.single is .Some(edit) {
+        let cur = match d.undo_state.get_view(edit) {
+            .Some(s) => s.count,
+            .None => 0u64,
+        }
+        changes.push(UndoChange { edit, count: cur + 1u64 })
+    }
+    for edit in txn.edits {
+        let cur = match d.undo_state.get_view(edit) {
+            .Some(s) => s.count,
+            .None => 0u64,
+        }
+        changes.push(UndoChange { edit, count: cur + 1u64 })
+    }
+    let op = UndoOp { id: EditId { actor: d.actor, seq }, actor: d.actor, seq, lamport: d.lamport, changes }
+    let _ = apply_undo_state(mut d, op)
+    rebuild(mut d)
+    d.undo_stack.push(txn)
+    d.outbox.push(Op.Undo { op })
+    true
+}
+
+pub fn Doc.take_outbox(mut d: Doc) -> Vec<Op> {
+    std.mem.take(mut d.outbox)
+}
+
+// ---------------------------------------------------------------------------
+// Text and index queries
+
+priv fn append_node_text(doc: Doc, root: u32, mut out: std.bytes.Bytes) {
+    let stack: Vec<u32> = Vec.with_capacity(64)
+    stack.push(root)
+    while stack.len() > 0u64 {
+        let idx = match stack.try_pop() {
+            .Some(i) => i,
+            .None => break,
+        }
+        let node = doc.nodes[idx.to_u64()]
+        if node.leaf {
+            for p in node.items {
+                let f = doc.frags[p.frag_idx.to_u64()]
+                out.push_str_range(f.text, p.start.to_u64(), p.end.to_u64() - p.start.to_u64())
+            }
+        } else {
+            let j = node.kids.len()
+            let w = j
+            while w > 0u64 {
+                w -= 1u64
+                stack.push(node.kids[w])
+            }
+        }
+    }
+}
+
+priv fn append_tail_text(doc: Doc, mut out: std.bytes.Bytes) {
+    for p in doc.tail {
+        let f = doc.frags[p.frag_idx.to_u64()]
+        out.push_str_range(f.text, p.start.to_u64(), p.end.to_u64() - p.start.to_u64())
+    }
+}
+
+priv fn append_tail_range(doc: Doc, root_bytes: u64, lo: u64, hi: u64, mut out: std.bytes.Bytes) {
+    let prefix = root_bytes
+    for p in doc.tail {
+        let plen = p.len()
+        let ps = prefix
+        let pe = prefix + plen
+        prefix = pe
+        if pe > lo && ps < hi {
+            let f = doc.frags[p.frag_idx.to_u64()]
+            let a = umax(lo, ps) - ps
+            let b = umin(hi, pe) - ps
+            if b > a {
+                let from = p.start.to_u64() + a
+                out.push_str_range(f.text, from, b - a)
+            }
+        }
+    }
+}
+
+priv fn append_range(
+    doc: Doc,
+    root: u32,
+    lo: u64,
+    hi: u64,
+    mut out: std.bytes.Bytes,
+) {
+    if hi <= lo {
+        return
+    }
+    let stack: Vec<(u32, u64)> = Vec.with_capacity(64)
+    stack.push((root, 0u64))
+    while stack.len() > 0u64 {
+        let frame = match stack.try_pop() {
+            .Some(f) => f,
+            .None => break,
+        }
+        let idx = frame.0
+        let base = frame.1
+        let node = doc.nodes[idx.to_u64()]
+        if base >= hi || base + node.bytes <= lo {
+            // skip disjoint subtree
+        } else if node.leaf {
+            let prefix = base
+            for p in node.items {
+                let plen = p.len()
+                let ps = prefix
+                let pe = prefix + plen
+                prefix = pe
+                if pe > lo && ps < hi {
+                    let f = doc.frags[p.frag_idx.to_u64()]
+                    let a = umax(lo, ps) - ps
+                    let b = umin(hi, pe) - ps
+                    if b > a {
+                        let from = p.start.to_u64() + a
+                        out.push_str_range(f.text, from, b - a)
+                    }
+                }
+            }
+        } else {
+            let end = base + node.bytes
+            let j = node.kids.len()
+            let w = j
+            while w > 0u64 {
+                w -= 1u64
+                let k = node.kids[w]
+                let kb = doc.nodes[k.to_u64()].bytes
+                let cb = end - kb
+                if cb < hi && cb + kb > lo {
+                    stack.push((k, cb))
+                }
+                end = cb
+            }
+        }
+    }
+}
+
+priv fn collect_delete_targets(doc: Doc, lo: u64, hi: u64) -> Vec<DeleteTarget> {
+    let out: Vec<DeleteTarget> = []
+    if hi <= lo || doc.byte_len() == 0u64 {
+        return out
+    }
+    let stack: Vec<(u32, u64)> = Vec.with_capacity(64)
+    stack.push((doc.root, 0u64))
+    while stack.len() > 0u64 {
+        let frame = match stack.try_pop() {
+            .Some(f) => f,
+            .None => break,
+        }
+        let idx = frame.0
+        let base = frame.1
+        let node = doc.nodes[idx.to_u64()]
+        if base >= hi || base + node.bytes <= lo {
+            // skip disjoint subtree
+        } else if node.leaf {
+            let prefix = base
+            for p in node.items {
+                let plen = p.len()
+                let ps = prefix
+                let pe = prefix + plen
+                prefix = pe
+                if pe > lo && ps < hi {
+                    let a = umax(lo, ps) - ps
+                    let b = umin(hi, pe) - ps
+                    if b > a {
+                        let f = doc.frags[p.frag_idx.to_u64()]
+                        out.push(DeleteTarget {
+                            frag: f.id,
+                            start: (p.start.to_u64() + a).to_u32(),
+                            end: (p.start.to_u64() + b).to_u32(),
+                        })
+                    }
+                }
+            }
+        } else {
+            let end = base + node.bytes
+            let j = node.kids.len()
+            let w = j
+            while w > 0u64 {
+                w -= 1u64
+                let k = node.kids[w]
+                let kb = doc.nodes[k.to_u64()].bytes
+                let cb = end - kb
+                if cb < hi && cb + kb > lo {
+                    stack.push((k, cb))
+                }
+                end = cb
+            }
+        }
+    }
+    out
+}
+
+pub fn Doc.text(d: Doc) -> str {
+    let out = std.bytes.Bytes.with_capacity(d.byte_len())
+    append_node_text(d, d.root, mut out)
+    append_tail_text(d, mut out)
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+pub fn Doc.text_at(d: Doc, snap: Snapshot) -> str {
+    let out = std.bytes.Bytes.with_capacity(snap.bytes)
+    append_node_text(d, snap.root, mut out)
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+pub fn Doc.text_bytes(d: Doc) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(d.byte_len())
+    append_node_text(d, d.root, mut out)
+    append_tail_text(d, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn Doc.text_at_bytes(d: Doc, snap: Snapshot) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(snap.bytes)
+    append_node_text(d, snap.root, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn Doc.text_range(d: Doc, start: u64, end: u64) -> str {
+    let total = d.byte_len()
+    let lo = umin(umin(start, end), total)
+    let hi = umin(umax(start, end), total)
+    if hi <= lo {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(hi - lo)
+    let root_bytes = d.nodes[d.root.to_u64()].bytes
+    if lo < root_bytes {
+        append_range(d, d.root, lo, umin(hi, root_bytes), mut out)
+    }
+    if hi > root_bytes {
+        append_tail_range(d, root_bytes, lo, hi, mut out)
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+pub fn Doc.text_range_bytes(d: Doc, start: u64, end: u64) -> Vec<u8> {
+    let total = d.byte_len()
+    let lo = umin(umin(start, end), total)
+    let hi = umin(umax(start, end), total)
+    let out = std.bytes.Bytes.with_capacity(if hi > lo { hi - lo } else { 0u64 })
+    let root_bytes = d.nodes[d.root.to_u64()].bytes
+    if hi > lo {
+        if lo < root_bytes {
+            append_range(d, d.root, lo, umin(hi, root_bytes), mut out)
+        }
+        if hi > root_bytes {
+            append_tail_range(d, root_bytes, lo, hi, mut out)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn Doc.byte_len(d: Doc) -> u64 {
+    d.nodes[d.root.to_u64()].bytes + d.tail_bytes
+}
+
+pub fn Doc.line_count(d: Doc) -> u64 {
+    let n = d.nodes[d.root.to_u64()]
+    let bytes = n.bytes + d.tail_bytes
+    if bytes == 0u64 { 1u64 } else { n.lines + d.tail_lines + 1u64 }
+}
+
+pub fn Doc.line_of_offset(d: Doc, offset: u64) -> u64 {
+    let root_node = d.nodes[d.root.to_u64()]
+    let root_bytes = root_node.bytes
+    let total_bytes = root_bytes + d.tail_bytes
+    let limit = umin(offset, total_bytes)
+    if limit == 0u64 {
+        return 0u64
+    }
+    if limit >= total_bytes {
+        return root_node.lines + d.tail_lines
+    }
+    if limit >= root_bytes {
+        let lines = root_node.lines
+        let take = limit - root_bytes
+        let prefix = 0u64
+        for p in d.tail {
+            if prefix >= take {
+                break
+            }
+            let plen = p.len()
+            if take >= prefix + plen {
+                lines += p.lines.to_u64()
+            } else {
+                let f = d.frags[p.frag_idx.to_u64()]
+                lines += count_lines(f.text, p.start.to_u64(), p.start.to_u64() + (take - prefix))
+                break
+            }
+            prefix += plen
+        }
+        return lines
+    }
+    let idx = d.root
+    let rem = limit
+    let total = 0u64
+    loop {
+        let node = d.nodes[idx.to_u64()]
+        if node.leaf {
+            let prefix = 0u64
+            let j = 0u64
+            while j < node.items.len() {
+                let p = node.items[j]
+                let plen = p.len()
+                if rem <= prefix {
+                    break
+                }
+                if rem >= prefix + plen {
+                    total += p.lines.to_u64()
+                    prefix += plen
+                    if rem == prefix {
+                        break
+                    }
+                    j += 1u64
+                } else {
+                    let take = rem - prefix
+                    let f = d.frags[p.frag_idx.to_u64()]
+                    total += count_lines(f.text, p.start.to_u64(), p.start.to_u64() + take)
+                    break
+                }
+            }
+            return total
+        }
+        let kids_len = node.kids.len()
+        let cum = 0u64
+        let i = 0u64
+        let descended = false
+        while i < kids_len {
+            let k = node.kids[i]
+            let cb = d.nodes[k.to_u64()].bytes
+            if rem < cum + cb {
+                idx = k
+                rem = rem - cum
+                descended = true
+                break
+            }
+            total += d.nodes[k.to_u64()].lines
+            cum += cb
+            i += 1u64
+        }
+        if !descended {
+            return total
+        }
+    }
+}
+
+pub fn Doc.offset_of_line(d: Doc, line: u64) -> u64 {
+    if line == 0u64 {
+        return 0u64
+    }
+    let root_node = d.nodes[d.root.to_u64()]
+    let root_bytes = root_node.bytes
+    let root_lines = root_node.lines
+    let total_bytes = root_bytes + d.tail_bytes
+    if total_bytes == 0u64 {
+        return 0u64
+    }
+    let newline_count = root_lines + d.tail_lines
+    if line > newline_count {
+        return total_bytes
+    }
+    if line > root_lines {
+        let target = line - root_lines
+        let pbase = root_bytes
+        let rem = target
+        for p in d.tail {
+            if rem > p.lines.to_u64() {
+                rem -= p.lines.to_u64()
+                pbase += p.len()
+            } else {
+                let f = d.frags[p.frag_idx.to_u64()]
+                let b: [u8] = f.text
+                let at = p.start.to_u64()
+                let end = p.end.to_u64()
+                let pos = at
+                while pos < end {
+                    let found = std.bytes.find_byte(b, pos, end, 10u8)
+                    if found >= end {
+                        break
+                    }
+                    rem -= 1u64
+                    if rem == 0u64 {
+                        return pbase + (found - at) + 1u64
+                    }
+                    pos = found + 1u64
+                }
+                return pbase + p.len()
+            }
+        }
+        return total_bytes
+    }
+    let idx = d.root
+    let rem = line
+    let global_base = 0u64
+    loop {
+        let node = d.nodes[idx.to_u64()]
+        if node.leaf {
+            let pbase = global_base
+            let j = 0u64
+            while j < node.items.len() {
+                let p = node.items[j]
+                if rem > p.lines.to_u64() {
+                    rem -= p.lines.to_u64()
+                    pbase += p.len()
+                } else {
+                    let f = d.frags[p.frag_idx.to_u64()]
+                    let b: [u8] = f.text
+                    let at = p.start.to_u64()
+                    let end = p.end.to_u64()
+                    let pos = at
+                    while pos < end {
+                        let found = std.bytes.find_byte(b, pos, end, 10u8)
+                        if found >= end {
+                            break
+                        }
+                        rem -= 1u64
+                        if rem == 0u64 {
+                            return pbase + (found - at) + 1u64
+                        }
+                        pos = found + 1u64
+                    }
+                    return pbase + p.len()
+                }
+                j += 1u64
+            }
+            return pbase
+        }
+        let kids_len = node.kids.len()
+        let i = 0u64
+        let descended = false
+        while i < kids_len {
+            let k = node.kids[i]
+            let nl = d.nodes[k.to_u64()].lines
+            if rem > nl {
+                rem -= nl
+                global_base += d.nodes[k.to_u64()].bytes
+            } else {
+                idx = k
+                descended = true
+                break
+            }
+            i += 1u64
+        }
+        if !descended {
+            return global_base
+        }
+    }
+}
+
+pub fn Doc.stats(d: Doc) -> Stats {
+    let n = d.nodes[d.root.to_u64()]
+    Stats {
+        fragments: d.frags.len(),
+        deletes: d.deletes.len(),
+        nodes: d.nodes.len(),
+        bytes: n.bytes + d.tail_bytes,
+        lines: n.lines + d.tail_lines,
+        undo_records: d.undo_state.len(),
+        tail_pieces: d.tail.len(),
+    }
+}
+
+pub fn Doc.fragment_count(d: Doc) -> u64 { d.frags.len() }
+pub fn Doc.node_count(d: Doc) -> u64 { d.nodes.len() }
+pub fn Doc.delete_count(d: Doc) -> u64 { d.deletes.len() }
+pub fn Doc.version_vector(d: Doc) -> VersionVector { d.version.clone() }
+pub fn Doc.fragment_exists(d: Doc, id: FragmentId) -> bool { d.frag_index.contains(id) }
+
+pub fn Doc.snapshot(mut d: Doc) -> Snapshot {
+    flush_tail(mut d)
+    let n = d.nodes[d.root.to_u64()]
+    Snapshot {
+        root: d.root,
+        bytes: n.bytes,
+        lines: n.lines,
+        version: d.version.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Anchors
+
+priv fn rightmost_piece(doc: Doc, root: u32) -> Option<Piece> {
+    let idx = root
+    loop {
+        let node = doc.nodes[idx.to_u64()]
+        if node.leaf {
+            if node.items.len() == 0u64 {
+                return .None
+            }
+            return .Some(node.items[node.items.len() - 1u64])
+        }
+        if node.kids.len() == 0u64 {
+            return .None
+        }
+        idx = node.kids[node.kids.len() - 1u64]
+    }
+}
+
+pub fn Doc.anchor_at(d: Doc, offset: u64, bias_right: bool) -> Anchor {
+    let root_bytes = d.nodes[d.root.to_u64()].bytes
+    let total = root_bytes + d.tail_bytes
+    if total == 0u64 {
+        return Anchor { frag: .None, offset: 0u32, bias_right }
+    }
+    let target = umin(offset, total)
+    if target >= total {
+        if d.tail.len() > 0u64 {
+            let last = d.tail[d.tail.len() - 1u64]
+            let f = d.frags[last.frag_idx.to_u64()]
+            return Anchor { frag: .Some(f.id), offset: last.end, bias_right }
+        }
+        if rightmost_piece(d, d.root) is .Some(last) {
+            let f = d.frags[last.frag_idx.to_u64()]
+            return Anchor { frag: .Some(f.id), offset: last.end, bias_right }
+        }
+        return Anchor { frag: .None, offset: 0u32, bias_right }
+    }
+    if target >= root_bytes {
+        let mut_prev: Option<Piece> = .None
+        if root_bytes > 0u64 && rightmost_piece(d, d.root) is .Some(p) {
+            mut_prev = .Some(p)
+        }
+        let prefix = 0u64
+        let rem = target - root_bytes
+        let i = 0u64
+        while i < d.tail.len() {
+            let p = d.tail[i]
+            let plen = p.len()
+            if rem < prefix + plen {
+                if rem > prefix {
+                    let f = d.frags[p.frag_idx.to_u64()]
+                    return Anchor {
+                        frag: .Some(f.id),
+                        offset: (p.start.to_u64() + (rem - prefix)).to_u32(),
+                        bias_right,
+                    }
+                }
+                if bias_right || mut_prev is .None {
+                    let f = d.frags[p.frag_idx.to_u64()]
+                    return Anchor { frag: .Some(f.id), offset: p.start, bias_right }
+                }
+                if mut_prev is .Some(pp) {
+                    let f = d.frags[pp.frag_idx.to_u64()]
+                    return Anchor { frag: .Some(f.id), offset: pp.end, bias_right }
+                }
+            }
+            mut_prev = .Some(p)
+            prefix += plen
+            i += 1u64
+        }
+        if mut_prev is .Some(pp) {
+            let f = d.frags[pp.frag_idx.to_u64()]
+            return Anchor { frag: .Some(f.id), offset: pp.end, bias_right }
+        }
+        return Anchor { frag: .None, offset: 0u32, bias_right }
+    }
+    let idx = d.root
+    let rem = target
+    let prev: Option<Piece> = .None
+    loop {
+        let node = d.nodes[idx.to_u64()]
+        if node.leaf {
+            let prefix = 0u64
+            let i = 0u64
+            while i < node.items.len() {
+                let p = node.items[i]
+                let plen = p.len()
+                if rem < prefix + plen {
+                    if rem > prefix {
+                        let f = d.frags[p.frag_idx.to_u64()]
+                        return Anchor {
+                            frag: .Some(f.id),
+                            offset: (p.start.to_u64() + (rem - prefix)).to_u32(),
+                            bias_right,
+                        }
+                    }
+                    if bias_right || prev is .None {
+                        let f = d.frags[p.frag_idx.to_u64()]
+                        return Anchor { frag: .Some(f.id), offset: p.start, bias_right }
+                    }
+                    if prev is .Some(pp) {
+                        let f = d.frags[pp.frag_idx.to_u64()]
+                        return Anchor { frag: .Some(f.id), offset: pp.end, bias_right }
+                    }
+                }
+                prev = .Some(p)
+                prefix += plen
+                i += 1u64
+            }
+            if prev is .Some(pp) {
+                let f = d.frags[pp.frag_idx.to_u64()]
+                return Anchor { frag: .Some(f.id), offset: pp.end, bias_right }
+            }
+            return Anchor { frag: .None, offset: 0u32, bias_right }
+        }
+        let kids_len = node.kids.len()
+        let cum = 0u64
+        let i = 0u64
+        let descended = false
+        while i < kids_len {
+            let k = node.kids[i]
+            let kb = d.nodes[k.to_u64()].bytes
+            if rem < cum + kb {
+                idx = k
+                rem = rem - cum
+                descended = true
+                break
+            }
+            if rightmost_piece(d, k) is .Some(p) {
+                prev = .Some(p)
+            }
+            cum += kb
+            i += 1u64
+        }
+        if !descended {
+            if prev is .Some(pp) {
+                let f = d.frags[pp.frag_idx.to_u64()]
+                return Anchor { frag: .Some(f.id), offset: pp.end, bias_right }
+            }
+            return Anchor { frag: .None, offset: 0u32, bias_right }
+        }
+    }
+}
+
+priv fn locate_anchor(doc: Doc, offset: u64, bias_right: bool) -> Anchor {
+    let total = doc.byte_len()
+    if total == 0u64 {
+        return Anchor { frag: .None, offset: 0u32, bias_right }
+    }
+    let target = umin(offset, total)
+    let idx = doc.root
+    let rem0 = target
+    let found_idx = idx
+    let found_rem = rem0
+    loop {
+        let node = doc.nodes[found_idx.to_u64()]
+        if node.leaf {
+            break
+        }
+        let cum = 0u64
+        let chosen = node.kids[node.kids.len() - 1u64]
+        let chosen_rem = found_rem - cum
+        let did = false
+        for k in node.kids {
+            let b = doc.nodes[k.to_u64()].bytes
+            if found_rem <= cum + b {
+                chosen = k
+                chosen_rem = found_rem - cum
+                did = true
+                break
+            }
+            cum += b
+        }
+        if !did {
+            chosen_rem = umin(found_rem - cum, doc.nodes[chosen.to_u64()].bytes)
+        }
+        found_idx = chosen
+        found_rem = chosen_rem
+    }
+    let node = doc.nodes[found_idx.to_u64()]
+    let prefix = 0u64
+    for p in node.items {
+        let plen = p.len()
+        if found_rem >= prefix && found_rem <= prefix + plen {
+            let f = doc.frags[p.frag_idx.to_u64()]
+            let in_piece = found_rem - prefix
+            return Anchor {
+                frag: .Some(f.id),
+                offset: (p.start.to_u64() + in_piece).to_u32(),
+                bias_right,
+            }
+        }
+        prefix += plen
+    }
+    // Should only happen on an empty leaf; anchor at document end.
+    Anchor { frag: .None, offset: 0u32, bias_right }
+}
+
+priv fn visible_len_range(
+    doc: Doc,
+    frag_idx: u32,
+    intervals: Vec<(u32, u32)>,
+    undone: bool,
+    from: u64,
+    to: u64,
+) -> u64 {
+    if undone {
+        return 0u64
+    }
+    let flen = doc.frags[frag_idx.to_u64()].text.len()
+    let a = umin(from, flen)
+    let b = umin(to, flen)
+    if b <= a {
+        return 0u64
+    }
+    let hidden = 0u64
+    for iv in intervals {
+        let s = iv.0.to_u64()
+        let e = iv.1.to_u64()
+        let lo = umax(a, s)
+        let hi = umin(b, e)
+        if hi > lo {
+            hidden += hi - lo
+        }
+    }
+    (b - a) - hidden
+}
+
+priv struct ResolveFrame {
+    frag: u32,
+    next: u64,
+    pos: u64,
+    intervals: Vec<(u32, u32)>,
+    undone: bool,
+    is_target: bool,
+    target_k: u64,
+    left_recorded: bool,
+}
+
+priv fn make_resolve_frame(doc: Doc, frag_idx: u32, target: FragmentId, k: u64) -> ResolveFrame {
+    let frag = doc.frags[frag_idx.to_u64()]
+    let is_target = frag.id == target
+    ResolveFrame {
+        frag: frag_idx,
+        next: 0u64,
+        pos: 0u64,
+        intervals: collect_del_intervals(doc, frag),
+        undone: if doc.undo_state.is_empty() {
+            false
+        } else {
+            edit_undone(doc.undo_state, frag.edit)
+        },
+        is_target,
+        target_k: k,
+        left_recorded: false,
+    }
+}
+
+// Exact iterative anchor resolution against the insertion tree and visibility
+// state. Handles hidden anchors and deleted gaps by collapsing to the anchored
+// boundary; bias_right places the point after children inserted at that offset.
+priv fn resolve_exact(doc: Doc, anchor: Anchor) -> u64 {
+    let target = match anchor.frag {
+        .Some(id) => id,
+        .None => return 0u64,
+    }
+    let stack: Vec<ResolveFrame> = []
+    let ri = doc.roots.len()
+    while ri > 0u64 {
+        ri -= 1u64
+        stack.push(make_resolve_frame(doc, doc.roots[ri], target, anchor.offset.to_u64()))
+    }
+    let total = 0u64
+    let left_val = 0u64
+    let right_val = 0u64
+    let got_target = false
+    let done = false
+    while stack.len() > 0u64 && !done {
+        let frame = match stack.try_pop() {
+            .Some(f) => f,
+            .None => break,
+        }
+        let flen = doc.frags[frame.frag.to_u64()].text.len()
+        let k = frame.target_k
+        let kid_count = child_count(doc, frame.frag)
+        if frame.is_target {
+            if frame.left_recorded {
+                if frame.next < kid_count {
+                    let kid = child_at(doc, frame.frag, frame.next)
+                    let off = umin(doc.frags[kid.to_u64()].parent.offset.to_u64(), flen)
+                    if off == k {
+                        let next = frame.next + 1u64
+                        let resumed = ResolveFrame {
+                            frag: frame.frag,
+                            next,
+                            pos: frame.pos,
+                            intervals: frame.intervals,
+                            undone: frame.undone,
+                            is_target: true,
+                            target_k: k,
+                            left_recorded: true,
+                        }
+                        stack.push(resumed)
+                        stack.push(make_resolve_frame(doc, kid, target, k))
+                    } else {
+                        right_val = total
+                        done = true
+                    }
+                } else {
+                    right_val = total
+                    done = true
+                }
+            } else {
+                let next_off = if frame.next < kid_count {
+                    let kid = child_at(doc, frame.frag, frame.next)
+                    umin(doc.frags[kid.to_u64()].parent.offset.to_u64(), flen)
+                } else {
+                    flen
+                }
+                if next_off < k {
+                    if next_off > frame.pos && !frame.undone {
+                        total += visible_len_range(doc, frame.frag, frame.intervals, frame.undone, frame.pos, next_off)
+                    }
+                    let kid = child_at(doc, frame.frag, frame.next)
+                    let next = frame.next + 1u64
+                    let resumed = ResolveFrame {
+                        frag: frame.frag,
+                        next,
+                        pos: next_off,
+                        intervals: frame.intervals,
+                        undone: frame.undone,
+                        is_target: true,
+                        target_k: k,
+                        left_recorded: false,
+                    }
+                    stack.push(resumed)
+                    stack.push(make_resolve_frame(doc, kid, target, k))
+                } else {
+                    if k > frame.pos && !frame.undone {
+                        total += visible_len_range(doc, frame.frag, frame.intervals, frame.undone, frame.pos, k)
+                    }
+                    left_val = total
+                    got_target = true
+                    if frame.next < kid_count {
+                        let kid = child_at(doc, frame.frag, frame.next)
+                        let off = umin(doc.frags[kid.to_u64()].parent.offset.to_u64(), flen)
+                        if off == k {
+                            let next = frame.next + 1u64
+                            let resumed = ResolveFrame {
+                                frag: frame.frag,
+                                next,
+                                pos: k,
+                                intervals: frame.intervals,
+                                undone: frame.undone,
+                                is_target: true,
+                                target_k: k,
+                                left_recorded: true,
+                            }
+                            stack.push(resumed)
+                            stack.push(make_resolve_frame(doc, kid, target, k))
+                        } else {
+                            right_val = total
+                            done = true
+                        }
+                    } else {
+                        right_val = total
+                        done = true
+                    }
+                }
+            }
+        } else {
+            if frame.next < kid_count {
+                let kid = child_at(doc, frame.frag, frame.next)
+                let off = umin(doc.frags[kid.to_u64()].parent.offset.to_u64(), flen)
+                if off > frame.pos && !frame.undone {
+                    total += visible_len_range(doc, frame.frag, frame.intervals, frame.undone, frame.pos, off)
+                }
+                let pos = if off > frame.pos { off } else { frame.pos }
+                let next = frame.next + 1u64
+                let resumed = ResolveFrame {
+                    frag: frame.frag,
+                    next,
+                    pos,
+                    intervals: frame.intervals,
+                    undone: frame.undone,
+                    is_target: false,
+                    target_k: k,
+                    left_recorded: false,
+                }
+                stack.push(resumed)
+                stack.push(make_resolve_frame(doc, kid, target, k))
+            } else {
+                if frame.pos < flen && !frame.undone {
+                    total += visible_len_range(doc, frame.frag, frame.intervals, frame.undone, frame.pos, flen)
+                }
+            }
+        }
+    }
+    if !got_target {
+        return 0u64
+    }
+    if anchor.bias_right { right_val } else { left_val }
+}
+
+priv fn visible_len_flat(
+    flen: u64,
+    own_visible: u64,
+    hidden: Vec<(u32, u32)>,
+    off: u64,
+    len: u64,
+    from: u64,
+    to: u64,
+) -> u64 {
+    if own_visible == 0u64 {
+        return 0u64
+    }
+    let a = umin(from, flen)
+    let b = umin(to, flen)
+    if b <= a {
+        return 0u64
+    }
+    if len == 0u64 {
+        return b - a
+    }
+    let hidden_bytes = 0u64
+    let i = 0u64
+    while i < len {
+        let iv = hidden[off + i]
+        let s = iv.0.to_u64()
+        let e = iv.1.to_u64()
+        let lo = umax(a, s)
+        let hi = umin(b, e)
+        if hi > lo {
+            hidden_bytes += hi - lo
+        }
+        i += 1u64
+    }
+    (b - a) - hidden_bytes
+}
+
+priv fn ensure_placement(mut d: Doc) {
+    if d.placement_valid {
+        return
+    }
+    let n = d.frags.len()
+    d.place_start.clear()
+    d.place_sub.clear()
+    d.place_present.clear()
+    d.place_own.clear()
+    d.place_hidden.clear()
+    d.place_hidden_off.clear()
+    d.place_hidden_len.clear()
+    let z = 0u64
+    while z < n {
+        d.place_start.push(0u64)
+        d.place_sub.push(0u64)
+        d.place_present.push(false)
+        d.place_own.push(0u64)
+        d.place_hidden_off.push(0u32)
+        d.place_hidden_len.push(0u32)
+        z += 1u64
+    }
+    let order: Vec<u32> = Vec.with_capacity(n)
+    let stack: Vec<u32> = Vec.with_capacity(64)
+    let ri = d.roots.len()
+    while ri > 0u64 {
+        ri -= 1u64
+        stack.push(d.roots[ri])
+    }
+    while stack.len() > 0u64 {
+        let idx = match stack.try_pop() {
+            .Some(i) => i,
+            .None => break,
+        }
+        order.push(idx)
+        d.place_present.items.set(idx.to_u64(), true)
+        let pid = d.frags[idx.to_u64()].id
+        if d.children.get_view(pid) is .Some(kids) {
+            let cc = kids.count()
+            let j = cc
+            while j > 0u64 {
+                j -= 1u64
+                stack.push(kids.at(j))
+            }
+        }
+    }
+    // Postorder: visible bytes emitted by each fragment subtree and cached
+    // hidden intervals (once per fragment).
+    let oi = order.len()
+    while oi > 0u64 {
+        let o = oi - 1u64
+        let idx = order[o]
+        let frag = d.frags[idx.to_u64()]
+        let flen = frag.text.len()
+        let undone = if d.undo_state.is_empty() {
+            false
+        } else {
+            edit_undone(d.undo_state, frag.edit)
+        }
+        let intervals = collect_del_intervals(d, frag)
+        let own = visible_len_range(d, idx, intervals, undone, 0u64, flen)
+        d.place_own.items.set(idx.to_u64(), own)
+        let hoff = d.place_hidden.len().to_u32()
+        for iv in intervals {
+            d.place_hidden.push(iv)
+        }
+        d.place_hidden_off.items.set(idx.to_u64(), hoff)
+        d.place_hidden_len.items.set(idx.to_u64(), d.place_hidden.len().to_u32() - hoff)
+        let mut_total = own
+        let cc = child_count(d, idx)
+        let ci = 0u64
+        while ci < cc {
+            let k = child_at(d, idx, ci)
+            mut_total += d.place_sub[k.to_u64()]
+            ci += 1u64
+        }
+        d.place_sub.items.set(idx.to_u64(), mut_total)
+        oi = o
+    }
+    // Preorder: visible global start offset of each fragment frame.
+    let emitted = 0u64
+    let r = 0u64
+    while r < d.roots.len() {
+        let root = d.roots[r]
+        d.place_start.items.set(root.to_u64(), emitted)
+        emitted += d.place_sub[root.to_u64()]
+        r += 1u64
+    }
+    let oi2 = 0u64
+    while oi2 < order.len() {
+        let idx = order[oi2]
+        let flen = d.frags[idx.to_u64()].text.len()
+        let own = d.place_own[idx.to_u64()]
+        let hoff = d.place_hidden_off[idx.to_u64()].to_u64()
+        let hlen = d.place_hidden_len[idx.to_u64()].to_u64()
+        let base = d.place_start[idx.to_u64()]
+        let cur = base
+        let own_pos = 0u64
+        let cc = child_count(d, idx)
+        let ci = 0u64
+        while ci < cc {
+            let k = child_at(d, idx, ci)
+            let off = umin(d.frags[k.to_u64()].parent.offset.to_u64(), flen)
+            if off > own_pos {
+                cur += visible_len_flat(flen, own, d.place_hidden, hoff, hlen, own_pos, off)
+                own_pos = off
+            }
+            d.place_start.items.set(k.to_u64(), cur)
+            cur += d.place_sub[k.to_u64()]
+            ci += 1u64
+        }
+        oi2 += 1u64
+    }
+    d.placement_valid = true
+}
+
+priv fn resolve_indexed(doc: Doc, anchor: Anchor) -> u64 {
+    let target = match anchor.frag {
+        .Some(id) => id,
+        .None => return 0u64,
+    }
+    let idx_u = match doc.frag_index.lookup(target) {
+        .Some(i) => i,
+        .None => return 0u64,
+    }
+    let idx = idx_u.to_u64()
+    if idx >= doc.place_present.len() || !doc.place_present[idx] {
+        return 0u64
+    }
+    let frag = doc.frags[idx]
+    let flen = frag.text.len()
+    let kraw = anchor.offset.to_u64()
+    let kclamp = umin(kraw, flen)
+    let own = doc.place_own[idx]
+    let hoff = doc.place_hidden_off[idx].to_u64()
+    let hlen = doc.place_hidden_len[idx].to_u64()
+    let own_before = if own == 0u64 || kclamp == 0u64 {
+        0u64
+    } else if hlen == 0u64 {
+        kclamp
+    } else {
+        let hidden = 0u64
+        let i = 0u64
+        while i < hlen {
+            let iv = doc.place_hidden[hoff + i]
+            let s = iv.0.to_u64()
+            let e = iv.1.to_u64()
+            if s >= kclamp {
+                break
+            }
+            let hi = umin(e, kclamp)
+            if hi > s {
+                hidden += hi - s
+            }
+            i += 1u64
+        }
+        kclamp - hidden
+    }
+    let left = doc.place_start[idx] + own_before
+    let at_k = 0u64
+    let cc = child_count(doc, idx_u)
+    let ci = 0u64
+    while ci < cc {
+        let child = child_at(doc, idx_u, ci)
+        let raw_off = doc.frags[child.to_u64()].parent.offset.to_u64()
+        let eff = umin(raw_off, flen)
+        if kraw > flen {
+            left += doc.place_sub[child.to_u64()]
+        } else if eff < kraw {
+            left += doc.place_sub[child.to_u64()]
+        } else if eff == kraw {
+            at_k += doc.place_sub[child.to_u64()]
+        }
+        ci += 1u64
+    }
+    let right = left + at_k
+    if anchor.bias_right { right } else { left }
+}
+
+pub fn Doc.resolve(mut doc: Doc, anchor: Anchor) -> u64 {
+    if anchor.frag is .None {
+        return 0u64
+    }
+    if !doc.placement_valid && doc.last_frag is .Some(lfi) {
+        if anchor.frag is .Some(target_id) {
+            if doc.frags[lfi.to_u64()].id == target_id && child_count(doc, lfi) == 0u64 {
+                let frag = doc.frags[lfi.to_u64()]
+                let flen = frag.text.len()
+                let undone = if doc.undo_state.is_empty() {
+                    false
+                } else {
+                    edit_undone(doc.undo_state, frag.edit)
+                }
+                let intervals = collect_del_intervals(doc, frag)
+                let own = visible_len_range(doc, lfi, intervals, undone, 0u64, flen)
+                let total = doc.byte_len()
+                let start = total - own
+                let kclamp = umin(anchor.offset.to_u64(), flen)
+                let before = visible_len_range(doc, lfi, intervals, undone, 0u64, kclamp)
+                return start + before
+            }
+        }
+    }
+    ensure_placement(mut doc)
+    resolve_indexed(doc, anchor)
+}
+
+pub fn Doc.resolve_many(mut doc: Doc, anchors: Vec<Anchor>) -> Vec<u64> {
+    ensure_placement(mut doc)
+    let out: Vec<u64> = Vec.with_capacity(anchors.len())
+    for a in anchors {
+        out.push(resolve_indexed(doc, a))
+    }
+    out
+}
+
+// Anchor resolution against an older snapshot root (visible pieces only; an
+// anchor inside text hidden at that snapshot resolves to 0).
+pub fn Doc.resolve_at(doc: Doc, snap: Snapshot, anchor: Anchor) -> u64 {
+    if anchor.frag is .None {
+        return 0u64
+    }
+    let target = match anchor.frag {
+        .Some(id) => id,
+        .None => return 0u64,
+    }
+    let stack: Vec<u32> = Vec.with_capacity(64)
+    stack.push(snap.root)
+    let k = anchor.offset.to_u64()
+    let prefix = 0u64
+    let left: Option<u64> = .None
+    let right: Option<u64> = .None
+    let exact: Option<u64> = .None
+    while stack.len() > 0u64 {
+        let idx = match stack.try_pop() {
+            .Some(i) => i,
+            .None => break,
+        }
+        let node = doc.nodes[idx.to_u64()]
+        if node.leaf {
+            for p in node.items {
+                let plen = p.len()
+                let f = doc.frags[p.frag_idx.to_u64()]
+                if f.id == target {
+                    let s = p.start.to_u64()
+                    let e = p.end.to_u64()
+                    if k > s && k < e {
+                        exact = .Some(prefix + (k - s))
+                    } else if k == e {
+                        left = .Some(prefix + plen)
+                    } else if k == s && right.is_none() {
+                        right = .Some(prefix)
+                    } else if e < k {
+                        left = .Some(prefix + plen)
+                    } else if s > k && right.is_none() {
+                        right = .Some(prefix)
+                    }
+                }
+                prefix += plen
+            }
+        } else {
+            let j = node.kids.len()
+            let w = j
+            while w > 0u64 {
+                w -= 1u64
+                stack.push(node.kids[w])
+            }
+        }
+    }
+    if exact is .Some(v) {
+        return v
+    }
+    if anchor.bias_right {
+        match right {
+            .Some(v) => v,
+            .None => match left {
+                .Some(v) => v,
+                .None => 0u64,
+            },
+        }
+    } else {
+        match left {
+            .Some(v) => v,
+            .None => match right {
+                .Some(v) => v,
+                .None => 0u64,
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compaction
+
+pub fn Doc.compact(mut d: Doc, pins: Vec<EditId>) -> u64 {
+    if d.deletes.len() == 0u64 {
+        return 0u64
+    }
+    let protected: Set<EditId> = Set.with_capacity(
+        d.undo_stack.len() + d.redo_stack.len() + pins.len() + 1u64
+    )
+    for t in d.undo_stack {
+        if t.single is .Some(e) {
+            let _ = protected.insert(e)
+        }
+        for e in t.edits {
+            let _ = protected.insert(e)
+        }
+    }
+    for t in d.redo_stack {
+        if t.single is .Some(e) {
+            let _ = protected.insert(e)
+        }
+        for e in t.edits {
+            let _ = protected.insert(e)
+        }
+    }
+    for p in pins {
+        let _ = protected.insert(p)
+    }
+    let dropped: Vec<EditId> = []
+    let i = 0u64
+    while i < d.deletes.len() {
+        let del_id = d.deletes[i].id
+        let owned = d.deletes[i].actor == d.actor
+        let undone = if d.undo_state.is_empty() {
+            false
+        } else {
+            edit_undone(d.undo_state, del_id)
+        }
+        if owned && undone && !protected.contains(del_id) {
+            dropped.push(del_id)
+        }
+        i += 1u64
+    }
+    let removed = dropped.len()
+    if removed == 0u64 {
+        return 0u64
+    }
+    let w = 0u64
+    let j = 0u64
+    while j < d.deletes.len() {
+        let del_id = d.deletes[j].id
+        let owned = d.deletes[j].actor == d.actor
+        let undone = if d.undo_state.is_empty() {
+            false
+        } else {
+            edit_undone(d.undo_state, del_id)
+        }
+        if !(owned && undone && !protected.contains(del_id)) {
+            if w != j {
+                std.Vec.swap(mut d.deletes, w, j)
+            }
+            w += 1u64
+        }
+        j += 1u64
+    }
+    d.deletes.truncate(w)
+    let new_index: Map<FragmentId, Vec<TargetRef>> = Map.with_capacity(d.deletes.len())
+    let di = 0u64
+    while di < d.deletes.len() {
+        let del = d.deletes[di]
+        for t in del.targets {
+            new_index.push_entry(t.frag, TargetRef {
+                delete: di.to_u32(),
+                start: t.start,
+                end: t.end,
+            })
+        }
+        di += 1u64
+    }
+    d.target_index = new_index
+    for id in dropped {
+        let _ = d.undo_state.remove(id)
+    }
+    d.placement_valid = false
+    removed
+}
+
+// ---------------------------------------------------------------------------
+// Tests (inline reference cases; broader tests live in *_tests.blood)
+
+test "empty doc" {
+    let d = Doc.new(1u32)
+    assert d.text() == ""
+    assert d.byte_len() == 0u64
+    assert d.line_count() == 1u64
+}
+
+test "append and text" {
+    let d = Doc.new(1u32)
+    let _ = d.append_local("hello\nworld")
+    assert d.text() == "hello\nworld"
+    assert d.byte_len() == 11u64
+    assert d.line_count() == 2u64
+}

@@ -1,0 +1,1198 @@
+namespace weft
+
+fn apply_all(mut d: Doc, ops: Vec<Op>) {
+    for op in ops {
+        let _ = d.apply_remote(op)
+    }
+}
+
+fn lines_text(n: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(n * 12u64)
+    let i = 0u64
+    while i < n {
+        b.push_str("hello world\n")
+        i += 1u64
+    }
+    b.to_str() ?? ""
+}
+
+test "insert in middle and line index" {
+    let d = Doc.new_from_text(1u32, "hello world\nsecond line\n")
+    let _ = d.insert_local(5u64, " brave")
+    assert d.text() == "hello brave world\nsecond line\n"
+    assert d.byte_len() == 30u64
+    assert d.line_count() == 3u64
+}
+
+test "byte offsets with utf8 and line index" {
+    let d = Doc.new_from_text(1u32, "héllo\n世界\n")
+    assert d.text() == "héllo\n世界\n"
+    assert d.byte_len() == 14u64
+    assert d.line_count() == 3u64
+    let _ = d.insert_local(7u64, "x")
+    assert d.text() == "héllo\nx世界\n"
+    assert d.line_count() == 3u64
+    assert d.line_of_offset(0u64) == 0u64
+    assert d.line_of_offset(7u64) == 1u64
+    assert d.line_of_offset(15u64) == 2u64
+}
+
+test "text range and snapshot views" {
+    let d = Doc.new_from_text(1u32, "hello world")
+    assert d.text_range(0u64, 5u64) == "hello"
+    assert d.text_range(6u64, 11u64) == "world"
+    assert d.text_range(4u64, 100u64) == "o world"
+    assert d.text_range(8u64, 3u64) == "lo wo"
+    let snap = d.snapshot()
+    let at5 = d.anchor_at(5u64, true)
+    let _ = d.insert_local(5u64, " brave")
+    let _ = d.delete_local(0u64, 2u64)
+    assert d.text() == "llo brave world"
+    assert d.text_at(snap) == "hello world"
+    assert snap.byte_len() == 11u64
+    assert snap.line_count() == 1u64
+    assert d.resolve_at(snap, at5) == 5u64
+}
+
+test "delete local and undo redo" {
+    let d = Doc.new_from_text(1u32, "abcdef")
+    let _ = d.insert_local(3u64, "XYZ")
+    assert d.text() == "abcXYZdef"
+    let _ = d.delete_local(3u64, 6u64)
+    assert d.text() == "abcdef"
+    assert d.undo()
+    assert d.text() == "abcXYZdef"
+    assert d.undo()
+    assert d.text() == "abcdef"
+    assert d.redo()
+    assert d.text() == "abcXYZdef"
+    assert d.redo()
+    assert d.text() == "abcdef"
+    assert !d.redo()
+    assert d.undo()
+    let _ = d.insert_local(0u64, "Q")
+    assert d.text() == "QabcXYZdef"
+    assert !d.redo()
+}
+
+test "anchor bias around inserted children" {
+    let d = Doc.new_from_text(1u32, "hello world")
+    let base = d.frags[0u64].id
+    let right = Anchor { frag: .Some(base), offset: 5u32, bias_right: true }
+    let left = Anchor { frag: .Some(base), offset: 5u32, bias_right: false }
+    assert d.resolve(right) == 5u64
+    let _ = d.insert_local(5u64, " brave")
+    assert d.text() == "hello brave world"
+    assert d.resolve(left) == 5u64
+    assert d.resolve(right) == 11u64
+    let _ = d.insert_local(0u64, ">> ")
+    assert d.resolve(left) == 8u64
+    assert d.resolve(right) == 14u64
+}
+
+test "anchor_at round trips visible offsets" {
+    let d = Doc.new_from_text(1u32, "abcdef\nghijkl\n")
+    let _ = d.insert_local(3u64, "XYZ")
+    let _ = d.delete_local(4u64, 6u64)
+    let n = d.byte_len()
+    let i = 0u64
+    while i <= n {
+        let left = d.anchor_at(i, false)
+        let right = d.anchor_at(i, true)
+        assert d.resolve(left) == i
+        assert d.resolve(right) == i
+        i += 1u64
+    }
+}
+
+test "hidden anchor collapses to deletion boundary" {
+    let d = Doc.new_from_text(1u32, "abcdef")
+    let base = d.frags[0u64].id
+    let _ = d.delete_local(2u64, 5u64)
+    assert d.text() == "abf"
+    let inside_left = Anchor { frag: .Some(base), offset: 3u32, bias_right: false }
+    let inside_right = Anchor { frag: .Some(base), offset: 3u32, bias_right: true }
+    assert d.resolve(inside_left) == 2u64
+    assert d.resolve(inside_right) == 2u64
+    let edge_left = Anchor { frag: .Some(base), offset: 5u32, bias_right: false }
+    let edge_right = Anchor { frag: .Some(base), offset: 5u32, bias_right: true }
+    assert d.resolve(edge_left) == 2u64
+    assert d.resolve(edge_right) == 2u64
+}
+
+test "concurrent inserts converge in both delivery orders" {
+    let a = Doc.new_from_text(1u32, "head tail")
+    let b = Doc.new_from_text(2u32, "head tail")
+    let _ = a.insert_local(5u64, "AAA")
+    let _ = b.insert_local(5u64, "BBB")
+    let ops_a = a.take_outbox()
+    let ops_b = b.take_outbox()
+    apply_all(mut a, ops_b.clone())
+    apply_all(mut b, ops_a)
+    assert a.text() == b.text()
+    assert a.text().contains("AAA") && a.text().contains("BBB")
+    assert a.line_count() == b.line_count()
+}
+
+test "delete vs concurrent insert inside range survives" {
+    let a = Doc.new_from_text(1u32, "abcdef")
+    let b = Doc.new_from_text(2u32, "abcdef")
+    let _ = a.delete_local(2u64, 4u64)
+    let _ = b.insert_local(3u64, "XY")
+    let ops_a = a.take_outbox()
+    let ops_b = b.take_outbox()
+    apply_all(mut a, ops_b.clone())
+    apply_all(mut b, ops_a)
+    assert a.text() == "abXYef"
+    assert b.text() == "abXYef"
+}
+
+test "undo is owner scoped and converges" {
+    let a = Doc.new_from_text(1u32, "base")
+    let b = Doc.new_from_text(2u32, "base")
+    let _ = a.insert_local(4u64, "-A")
+    let _ = b.insert_local(4u64, "-B")
+    let ops_a = a.take_outbox()
+    let ops_b = b.take_outbox()
+    apply_all(mut a, ops_b.clone())
+    apply_all(mut b, ops_a.clone())
+    assert a.text() == b.text()
+    assert a.text().contains("-A") && a.text().contains("-B")
+    assert a.undo()
+    let undo_a = a.take_outbox()
+    apply_all(mut b, undo_a.clone())
+    assert a.text() == "base-B"
+    assert b.text() == "base-B"
+    assert b.undo()
+    let undo_b = b.take_outbox()
+    apply_all(mut a, undo_b.clone())
+    assert a.text() == "base"
+    assert b.text() == "base"
+    let _ = a.redo()
+    let _ = b.redo()
+    let redos_a = a.take_outbox()
+    let redos_b = b.take_outbox()
+    apply_all(mut a, redos_b)
+    apply_all(mut b, redos_a)
+    assert a.text() == b.text()
+    assert a.text().contains("-A") && a.text().contains("-B")
+}
+
+test "out of order child arrives before parent inserts converge" {
+    let a = Doc.new_from_text(1u32, "base")
+    let b = Doc.new_from_text(2u32, "base")
+    let _ = a.insert_local(4u64, "A1")
+    let _ = a.append_local("A2")
+    let ops = a.take_outbox()
+    // Deliver the nested append before the insert that creates its parent.
+    let rev: Vec<Op> = []
+    let i = ops.len()
+    while i > 0u64 {
+        rev.push(ops[i - 1u64].clone())
+        i -= 1u64
+    }
+    apply_all(mut b, rev)
+    assert b.text() == "baseA1A2"
+    // Duplicate replay is idempotent.
+    apply_all(mut b, ops)
+    assert b.text() == "baseA1A2"
+    assert b.fragment_count() == 3u64
+}
+
+test "undo record cannot toggle another actor's edit" {
+    let a = Doc.new_from_text(1u32, "base")
+    let b = Doc.new_from_text(2u32, "base")
+    let ins = a.insert_local(4u64, "-A")
+    let ops_a = a.take_outbox()
+    apply_all(mut b, ops_a)
+    assert b.text() == "base-A"
+    let edit = EditId { actor: ins.actor, seq: ins.seq }
+    let forged = UndoOp {
+        id: EditId { actor: 2u32, seq: 99u64 },
+        actor: 2u32,
+        seq: 99u64,
+        lamport: 99u64,
+        changes: [UndoChange { edit, count: 1u64 }],
+    }
+    assert !b.apply_undo(forged)
+    assert b.text() == "base-A"
+}
+
+test "malformed ops are rejected" {
+    let d = Doc.new_from_text(1u32, "abc")
+    let bad_insert = InsertOp {
+        id: FragmentId { actor: 1u32, seq: 10u64 },
+        edit: EditId { actor: 1u32, seq: 10u64 },
+        actor: 2u32,
+        seq: 10u64,
+        parent: Anchor.root(),
+        text: "x",
+        lamport: 2u64,
+    }
+    assert !d.apply_insert(bad_insert)
+    let bad_delete = DeleteOp {
+        id: EditId { actor: 1u32, seq: 11u64 },
+        actor: 1u32,
+        seq: 11u64,
+        lamport: 2u64,
+        version: VersionVector.new(),
+        observed: KnownSet.new(),
+        targets: [DeleteTarget { frag: FragmentId { actor: 0u32, seq: 1u64 }, start: 3u32, end: 1u32 }],
+    }
+    assert !d.apply_delete(bad_delete)
+    assert d.text() == "abc"
+}
+
+test "transaction groups multiple edits into one undo" {
+    let d = Doc.new_from_text(1u32, "abcdef")
+    assert d.begin_transaction()
+    assert !d.begin_transaction()
+    let _ = d.insert_local(3u64, "X")
+    let _ = d.delete_local(0u64, 1u64)
+    assert d.text() == "bcXdef"
+    assert !d.undo()
+    assert d.commit_transaction()
+    assert d.text() == "bcXdef"
+    assert d.undo()
+    assert d.text() == "abcdef"
+    assert d.redo()
+    assert d.text() == "bcXdef"
+}
+
+test "transaction abort hides its ops and converges" {
+    let a = Doc.new_from_text(1u32, "abcdef")
+    let b = Doc.new_from_text(2u32, "abcdef")
+    assert a.begin_transaction()
+    let _ = a.insert_local(2u64, "QQ")
+    let _ = a.delete_local(4u64, 6u64)
+    assert a.text() == "abQQef"
+    assert a.abort_transaction()
+    assert a.text() == "abcdef"
+    assert !a.undo()
+    let ops = a.take_outbox()
+    apply_all(mut b, ops)
+    assert b.text() == "abcdef"
+}
+
+test "apply_transaction rejects malformed batch atomically" {
+    let d = Doc.new_from_text(1u32, "abcdef")
+    let good = InsertOp {
+        id: FragmentId { actor: 2u32, seq: 1u64 },
+        edit: EditId { actor: 2u32, seq: 1u64 },
+        actor: 2u32,
+        seq: 1u64,
+        parent: Anchor.root(),
+        text: "XX",
+        lamport: 5u64,
+    }
+    let bad = InsertOp {
+        id: FragmentId { actor: 2u32, seq: 2u64 },
+        edit: EditId { actor: 2u32, seq: 2u64 },
+        actor: 2u32,
+        seq: 2u64,
+        parent: Anchor.root(),
+        text: "YY",
+        lamport: 0u64,
+    }
+    let ops: Vec<Op> = [Op.Insert { op: good }, Op.Insert { op: bad }]
+    assert !d.apply_transaction(ops)
+    assert d.text() == "abcdef"
+}
+
+test "snapshots remain stable while document changes" {
+    let d = Doc.new_from_text(1u32, "first\n")
+    let snap = d.snapshot()
+    let _ = d.append_local("second\n")
+    assert d.text() == "first\nsecond\n"
+    assert d.text_at(snap) == "first\n"
+    assert snap.line_count() == 2u64
+    let _ = d.append_local("third\n")
+    assert d.text_at(snap) == "first\n"
+    assert d.line_count() == 4u64
+    assert snap.version_vector().get(0u32) == 1u64
+    assert d.version_vector().get(1u32) == 2u64
+}
+
+test "compaction keeps pinned tombstones" {
+    let d = Doc.new_from_text(1u32, "abcdef")
+    let _ = d.delete_local(1u64, 3u64)
+    assert d.text() == "adef"
+    assert d.delete_count() == 1u64
+    assert d.compact([]) == 0u64
+    assert d.undo()
+    assert d.text() == "abcdef"
+    assert d.delete_count() == 1u64
+    let ops = d.take_outbox()
+    let _ = ops
+    let edit = EditId { actor: 1u32, seq: 1u64 }
+    assert d.compact([edit]) == 0u64
+    let _ = d.insert_local(0u64, "Z")
+    assert d.text() == "Zabcdef"
+    let snap = d.snapshot()
+    assert d.compact([]) == 1u64
+    assert d.delete_count() == 0u64
+    assert d.text() == "Zabcdef"
+    assert d.text_at(snap) == "Zabcdef"
+}
+
+test "three replicas converge under reordered delivery including undo redo" {
+    let base = "0123456789\nabcdefghij\n"
+    let a = Doc.new_from_text(1u32, base)
+    let b = Doc.new_from_text(2u32, base)
+    let c = Doc.new_from_text(3u32, base)
+    let _ = a.insert_local(5u64, "[A1]")
+    let _ = a.delete_local(0u64, 2u64)
+    let _ = b.insert_local(5u64, "[B1]")
+    let _ = b.append_local("-tailB")
+    let _ = c.insert_local(12u64, "[C1]")
+    let _ = c.insert_local(0u64, "headC:")
+    let _ = a.insert_local(6u64, "A2")
+    let _ = a.undo()
+    let _ = a.redo()
+    let _ = b.undo()
+    let _ = b.undo()
+    let _ = c.undo()
+    let ops_a = a.take_outbox()
+    let ops_b = b.take_outbox()
+    let ops_c = c.take_outbox()
+    let all: Vec<Op> = []
+    for op in ops_a { all.push(op.clone()) }
+    for op in ops_b { all.push(op.clone()) }
+    for op in ops_c { all.push(op.clone()) }
+    let r1 = Doc.new_from_text(11u32, base)
+    let r2 = Doc.new_from_text(12u32, base)
+    let r3 = Doc.new_from_text(13u32, base)
+    for op in all { let _ = r1.apply_remote(op) }
+    {
+        let rev: Vec<Op> = []
+        let i = all.len()
+        while i > 0u64 {
+            rev.push(all[i - 1u64].clone())
+            i -= 1u64
+        }
+        for op in rev { let _ = r2.apply_remote(op) }
+    }
+    {
+        let i = 0u64
+        while i < all.len() {
+            let _ = r3.apply_remote(all[i].clone())
+            i += 2u64
+        }
+        let j = if all.len() % 2u64 == 0u64 { all.len() } else { all.len() - 1u64 }
+        while j > 0u64 {
+            let _ = r3.apply_remote(all[j - 1u64].clone())
+            j -= 2u64
+        }
+    }
+    assert r1.text() == r2.text()
+    assert r2.text() == r3.text()
+    assert r1.byte_len() == r2.byte_len()
+    assert r1.line_count() == r2.line_count()
+    let base_frag = r1.frags[0u64].id
+    let a0 = Anchor { frag: .Some(base_frag), offset: 5u32, bias_right: true }
+    let a1 = Anchor { frag: .Some(base_frag), offset: 5u32, bias_right: false }
+    assert r1.resolve(a0) == r2.resolve(a0)
+    assert r1.resolve(a0) == r3.resolve(a0)
+    assert r1.resolve(a1) == r2.resolve(a1)
+}
+
+test "randomized local edits against byte-vector model" {
+    let d = Doc.new_from_text(1u32, "seed")
+    let model: Vec<u8> = []
+    let mi = 0u64
+    while mi < 4u64 {
+        model.push("seed".byte(mi))
+        mi += 1u64
+    }
+    let st0 = 123456789u64
+    let step = 0u64
+    let st = st0
+    let m = move model
+    while step < 160u64 {
+        let st2 = st.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let choice = (st2 >> 32u64) % 10u64
+        if choice < 6u64 || m.len() == 0u64 {
+            let pos = (st2 >> 8u64) % (m.len() + 1u64)
+            let ins = match (st2 >> 16u64) % 4u64 {
+                0u64 => "a",
+                1u64 => "bc",
+                2u64 => "\n",
+                _ => "Z",
+            }
+            let _ = d.insert_local(pos, ins)
+            model_insert(mut m, pos, ins)
+        } else {
+            let a = (st2 >> 8u64) % m.len()
+            let b = a + 1u64 + ((st2 >> 16u64) % (m.len() - a))
+            let _ = d.delete_local(a, b)
+            model_delete(mut m, a, b)
+        }
+        assert d.text() == oracle_text(m)
+        assert d.byte_len() == m.len()
+        step += 1u64
+        st = st2
+    }
+}
+
+priv fn model_insert(mut m: Vec<u8>, pos: u64, text: str) -> () {
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < m.len() {
+        if i == pos {
+            let j = 0u64
+            while j < text.len() {
+                out.push(text.byte(j))
+                j += 1u64
+            }
+        }
+        out.push(m[i])
+        i += 1u64
+    }
+    if pos >= m.len() {
+        let j = 0u64
+        while j < text.len() {
+            out.push(text.byte(j))
+            j += 1u64
+        }
+    }
+    m.clear()
+    for b in out { m.push(b) }
+}
+
+priv fn model_delete(mut m: Vec<u8>, start: u64, end: u64) -> () {
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < m.len() {
+        if i < start || i >= end {
+            out.push(m[i])
+        }
+        i += 1u64
+    }
+    m.clear()
+    for b in out { m.push(b) }
+}
+
+priv fn oracle_text(m: Vec<u8>) -> str {
+    let b = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < m.len() {
+        b.push_byte(m[i])
+        i += 1u64
+    }
+    b.to_str() ?? ""
+}
+
+test "three replicas convergent with random interleavings and duplicate delivery" {
+    let base = "one\ntwo\nthree\n"
+    let d1 = Doc.new_from_text(1u32, base)
+    let d2 = Doc.new_from_text(2u32, base)
+    let d3 = Doc.new_from_text(3u32, base)
+    let st = 42u64
+    // Generate 45 local ops spread across three actors without syncing.
+    let step = 0u64
+    while step < 45u64 {
+        let next_st = st.wrapping_mul(1103515245u64).wrapping_add(12345u64)
+        let which = (next_st >> 8u64) % 3u64
+        let choice = (next_st >> 16u64) % 10u64
+        if which == 0u64 {
+            do_random_edit(mut d1, next_st, choice)
+        } else if which == 1u64 {
+            do_random_edit(mut d2, next_st, choice)
+        } else {
+            do_random_edit(mut d3, next_st, choice)
+        }
+        step += 1u64
+        st = next_st
+    }
+    let o1 = d1.take_outbox()
+    let o2 = d2.take_outbox()
+    let o3 = d3.take_outbox()
+    let all: Vec<Op> = []
+    for op in o1 { all.push(op.clone()) }
+    for op in o2 { all.push(op.clone()) }
+    for op in o3 { all.push(op.clone()) }
+    // Three fresh replicas receive the same set in three different orders,
+    // with duplicates mixed in.
+    let r1 = Doc.new_from_text(11u32, base)
+    let r2 = Doc.new_from_text(12u32, base)
+    let r3 = Doc.new_from_text(13u32, base)
+    for op in all {
+        let _ = r1.apply_remote(op)
+    }
+    let i = all.len()
+    while i > 0u64 {
+        let _ = r2.apply_remote(all[i - 1u64].clone())
+        i -= 1u64
+    }
+    let j = 0u64
+    while j < all.len() {
+        let _ = r3.apply_remote(all[j].clone())
+        if j % 3u64 == 0u64 {
+            let _ = r3.apply_remote(all[j].clone())
+        }
+        j += 1u64
+    }
+    // Deliver remaining odds to r3.
+    let k = 1u64
+    while k < all.len() {
+        let _ = r3.apply_remote(all[k].clone())
+        k += 2u64
+    }
+    assert r1.text() == r2.text()
+    assert r2.text() == r3.text()
+    assert r1.line_count() == r2.line_count()
+    assert r1.line_count() == r3.line_count()
+    assert r1.byte_len() == r3.byte_len()
+}
+
+priv fn do_random_edit(mut d: Doc, st: u64, choice: u64) {
+    let n = d.byte_len()
+    if choice < 3u64 || n == 0u64 {
+        let pos = (st >> 24u64) % (n + 1u64)
+        let ins = match (st >> 32u64) % 4u64 {
+            0u64 => "x",
+            1u64 => "yz",
+            2u64 => "\n",
+            _ => "QQ",
+        }
+        let _ = d.insert_local(pos, ins)
+    } else if choice < 7u64 {
+        let a = (st >> 24u64) % n
+        let b = a + 1u64 + ((st >> 32u64) % (n - a))
+        let _ = d.delete_local(a, b)
+    } else if choice < 9u64 {
+        let _ = d.undo()
+    } else {
+        let _ = d.redo()
+    }
+}
+
+test "1M line open and line index" {
+    let text = lines_text(1000000u64)
+    let d = Doc.new_from_text(1u32, text)
+    assert d.line_count() == 1000001u64
+    assert d.byte_len() == 12000000u64
+    assert d.text().len() == 12000000u64
+    assert d.fragment_count() == 1u64
+}
+
+test "invalid utf8 bytes are preserved by byte api" {
+    let d = Doc.new_from_text(1u32, "é")
+    let _ = d.insert_local(1u64, "x")
+    let bytes = d.text_bytes()
+    assert bytes.len() == 3u64
+    assert bytes[0u64] == 195u8
+    assert bytes[1u64] == 120u8
+    assert bytes[2u64] == 169u8
+    assert d.text() == ""
+    let _ = d.delete_local(1u64, 2u64)
+    assert d.text() == "é"
+}
+
+test "out of order delete before target insert applies when target arrives" {
+    let a = Doc.new_from_text(1u32, "abcdef")
+    let ins = a.insert_local(3u64, "XY")
+    let ins_ops = a.take_outbox()
+    let b = Doc.new_from_text(2u32, "abcdef")
+    apply_all(mut b, ins_ops.clone())
+    let del = b.delete_local(3u64, 5u64)
+    let c = Doc.new_from_text(3u32, "abcdef")
+    assert c.apply_delete(del)
+    assert c.text() == "abcdef"
+    assert c.apply_insert(ins)
+    assert c.text() == "abcdef"
+}
+
+test "deep insertion chain traverses iteratively" {
+    let d = Doc.new(1u32)
+    let i = 0u64
+    while i < 2000u64 {
+        let _ = d.append_local("a")
+        i += 1u64
+    }
+    assert d.text().len() == 2000u64
+    let _ = d.insert_local(0u64, "X")
+    assert d.text().len() == 2001u64
+    assert d.text_range(0u64, 1u64) == "X"
+    let end = d.anchor_at(2001u64, true)
+    assert d.resolve(end) == 2001u64
+    assert d.undo()
+    assert d.text().len() == 2000u64
+}
+
+test "undo counts use lamport last writer wins" {
+    let a = Doc.new_from_text(1u32, "abcdef")
+    let ins = a.insert_local(3u64, "XY")
+    let ops = a.take_outbox()
+    let b = Doc.new_from_text(2u32, "abcdef")
+    apply_all(mut b, ops)
+    assert b.text() == "abcXYdef"
+    let edit = EditId { actor: ins.actor, seq: ins.seq }
+    let first = UndoOp {
+        id: EditId { actor: 1u32, seq: 10u64 },
+        actor: 1u32,
+        seq: 10u64,
+        lamport: 20u64,
+        changes: [UndoChange { edit, count: 1u64 }],
+    }
+    let stale = UndoOp {
+        id: EditId { actor: 1u32, seq: 11u64 },
+        actor: 1u32,
+        seq: 11u64,
+        lamport: 19u64,
+        changes: [UndoChange { edit, count: 2u64 }],
+    }
+    assert b.apply_undo(first)
+    assert b.text() == "abcdef"
+    assert b.apply_undo(stale)
+    assert b.text() == "abcdef"
+}
+
+priv fn tree_ok(d: Doc) -> bool {
+    let stack: Vec<(u32, u8)> = []
+    stack.push((d.root, d.nodes[d.root.to_u64()].height))
+    let ok = true
+    while stack.len() > 0u64 {
+        let item = match stack.try_pop() {
+            .Some(x) => x,
+            .None => break,
+        }
+        let idx = item.0
+        let eh = item.1
+        let node = d.nodes[idx.to_u64()]
+        if node.height != eh {
+            return false
+        }
+        if node.leaf {
+            let b = 0u64
+            let l = 0u64
+            let i = 0u64
+            while i < node.items.len() {
+                let p = node.items[i]
+                if p.end <= p.start {
+                    return false
+                }
+                if p.frag_idx.to_u64() >= d.frags.len() {
+                    return false
+                }
+                let f = d.frags[p.frag_idx.to_u64()]
+                if p.end.to_u64() > f.text.len() {
+                    return false
+                }
+                b += p.len()
+                l += p.lines.to_u64()
+                i += 1u64
+            }
+            if b != node.bytes || l != node.lines {
+                return false
+            }
+            if node.items.len() > 64u64 || node.bytes > 73728u64 {
+                return false
+            }
+        } else {
+            if node.kids.len() == 0u64 || node.kids.len() > 32u64 {
+                return false
+            }
+            let b = 0u64
+            let l = 0u64
+            let i = 0u64
+            while i < node.kids.len() {
+                let k = node.kids[i]
+                if k.to_u64() >= d.nodes.len() {
+                    return false
+                }
+                let child = d.nodes[k.to_u64()]
+                if child.height + 1u8 != node.height {
+                    return false
+                }
+                b += child.bytes
+                l += child.lines
+                stack.push((k, child.height))
+                i += 1u64
+            }
+            if b != node.bytes || l != node.lines {
+                return false
+            }
+        }
+    }
+    let ps = 0u64
+    let ls = 0u64
+    let ti = 0u64
+    while ti < d.tail.len() {
+        let p = d.tail[ti]
+        if p.end <= p.start || p.frag_idx.to_u64() >= d.frags.len() {
+            return false
+        }
+        let f = d.frags[p.frag_idx.to_u64()]
+        if p.end.to_u64() > f.text.len() {
+            return false
+        }
+        ps += p.len()
+        ls += p.lines.to_u64()
+        ti += 1u64
+    }
+    if ps != d.tail_bytes || ls != d.tail_lines {
+        return false
+    }
+    ok
+}
+
+priv fn assert_matches_rebuild(d: Doc) {
+    let copy = d.clone()
+    rebuild(mut copy)
+    assert copy.text() == d.text()
+    assert copy.byte_len() == d.byte_len()
+    assert copy.line_count() == d.line_count()
+    let st = d.stats()
+    assert copy.nodes[copy.root.to_u64()].bytes == st.bytes
+    assert copy.nodes[copy.root.to_u64()].lines == st.lines
+}
+
+priv fn offset_of_text(d: Doc, needle: str) -> u64 {
+    d.text().find(needle) ?? 0u64
+}
+
+test "gap-safe version vector and exact delete coverage" {
+    let d = Doc.new_from_text(1u32, "base")
+    let op2 = InsertOp {
+        id: FragmentId { actor: 2u32, seq: 2u64 },
+        edit: EditId { actor: 2u32, seq: 2u64 },
+        actor: 2u32,
+        seq: 2u64,
+        parent: Anchor.root(),
+        text: "TWO",
+        lamport: 10u64,
+    }
+    assert d.apply_insert(op2)
+    assert d.version_vector().get(2u32) == 0u64
+    assert d.text() == "TWObase"
+    let del = d.delete_local(0u64, 3u64)
+    assert del.version.get(2u32) == 0u64
+    assert del.observed.has(2u32, 2u64)
+    assert d.text() == "base"
+    let op1 = InsertOp {
+        id: FragmentId { actor: 2u32, seq: 1u64 },
+        edit: EditId { actor: 2u32, seq: 1u64 },
+        actor: 2u32,
+        seq: 1u64,
+        parent: Anchor.root(),
+        text: "ONE",
+        lamport: 5u64,
+    }
+    assert d.apply_insert(op1)
+    assert d.version_vector().get(2u32) == 2u64
+    assert d.text() == "ONEbase"
+    assert tree_ok(d)
+}
+
+test "same actor equal lamport undo is total and order independent" {
+    let a = Doc.new_from_text(1u32, "abcdef")
+    let ins = a.insert_local(3u64, "XY")
+    let ops = a.take_outbox()
+    let edit = EditId { actor: ins.actor, seq: ins.seq }
+    let first = UndoOp {
+        id: EditId { actor: 1u32, seq: 10u64 },
+        actor: 1u32,
+        seq: 10u64,
+        lamport: 20u64,
+        changes: [UndoChange { edit, count: 1u64 }],
+    }
+    let second = UndoOp {
+        id: EditId { actor: 1u32, seq: 11u64 },
+        actor: 1u32,
+        seq: 11u64,
+        lamport: 20u64,
+        changes: [UndoChange { edit, count: 2u64 }],
+    }
+    let d1 = Doc.new_from_text(2u32, "abcdef")
+    assert d1.apply_transaction(ops.clone())
+    assert d1.apply_undo(first)
+    assert d1.apply_undo(second)
+    let d2 = Doc.new_from_text(2u32, "abcdef")
+    assert d2.apply_transaction(ops)
+    assert d2.apply_undo(second)
+    assert d2.apply_undo(first)
+    assert d1.text() == "abcXYdef"
+    assert d2.text() == "abcXYdef"
+}
+
+test "incremental edits match full rebuild oracle and tree invariants" {
+    let d = Doc.new_from_text(1u32, "seed text\n")
+    assert tree_ok(d)
+    let st = 987654321u64
+    let step = 0u64
+    while step < 200u64 {
+        let st2 = st.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let n = d.byte_len()
+        let choice = (st2 >> 32u64) % 10u64
+        if choice < 5u64 || n == 0u64 {
+            let pos = (st2 >> 8u64) % (n + 1u64)
+            let ins = match (st2 >> 16u64) % 4u64 {
+                0u64 => "a",
+                1u64 => "bcdef",
+                2u64 => "\n",
+                _ => "0123456789",
+            }
+            let _ = d.insert_local(pos, ins)
+        } else {
+            let a = (st2 >> 8u64) % n
+            let b = a + 1u64 + ((st2 >> 16u64) % (n - a))
+            let _ = d.delete_local(a, b)
+        }
+        assert tree_ok(d)
+        assert_matches_rebuild(d)
+        step += 1u64
+        st = st2
+    }
+}
+
+test "large paste and edits across chunk boundaries preserve invariants" {
+    let huge = "0123456789abcdef\n"
+    let d = Doc.from_text(1u32, huge.clone())
+    let _ = d.insert_local(0u64, huge)
+    let _ = d.insert_local(d.byte_len(), huge)
+    let _ = d.insert_local(17u64, huge)
+    let _ = d.delete_local(5u64, 400u64)
+    let _ = d.insert_local(3u64, huge)
+    assert tree_ok(d)
+    assert_matches_rebuild(d)
+}
+
+test "offset_of_line and tail-buffered queries" {
+    let d = Doc.new(1u32)
+    let _ = d.append_local("ab\n")
+    let _ = d.append_local("cd\n")
+    let _ = d.append_local("ef")
+    assert d.text() == "ab\ncd\nef"
+    assert d.line_count() == 3u64
+    assert d.offset_of_line(0u64) == 0u64
+    assert d.offset_of_line(1u64) == 3u64
+    assert d.offset_of_line(2u64) == 6u64
+    assert d.offset_of_line(9u64) == 8u64
+    assert d.line_of_offset(0u64) == 0u64
+    assert d.line_of_offset(3u64) == 1u64
+    assert d.line_of_offset(5u64) == 1u64
+    assert d.line_of_offset(6u64) == 2u64
+    assert d.line_of_offset(8u64) == 2u64
+    assert d.text_range(2u64, 5u64) == "\ncd"
+    assert d.text_range(5u64, 8u64) == "\nef"
+    assert d.text_range_bytes(1u64, 7u64).len() == 6u64
+    let snap = d.snapshot()
+    assert d.stats().tail_pieces == 0u64
+    let _ = d.append_local("gh\n")
+    assert d.stats().tail_pieces > 0u64
+    assert d.text() == "ab\ncd\nefgh\n"
+    assert d.line_count() == 4u64
+    assert d.text_at(snap) == "ab\ncd\nef"
+    assert snap.line_count() == 3u64
+    let mix = Doc.new_from_text(1u32, "root\nline\n")
+    let _ = mix.append_local("tail\n")
+    assert mix.line_count() == 4u64
+    assert mix.offset_of_line(2u64) == 10u64
+    assert mix.offset_of_line(3u64) == 15u64
+    assert mix.line_of_offset(15u64) == 3u64
+    assert mix.line_of_offset(14u64) == 2u64
+    let mi = 0u64
+    while mi <= mix.byte_len() {
+        let ml = mix.anchor_at(mi, false)
+        let mr = mix.anchor_at(mi, true)
+        assert mix.resolve(ml) == mi
+        assert mix.resolve(mr) == mi
+        mi += 1u64
+    }
+    assert d.anchor_at(7u64, true).bias_right
+    let i = 0u64
+    while i <= d.byte_len() {
+        let l = d.anchor_at(i, false)
+        let r = d.anchor_at(i, true)
+        assert d.resolve(l) == i
+        assert d.resolve(r) == i
+        i += 1u64
+    }
+    let _ = d.delete_local(1u64, 4u64)
+    assert d.text() == "ad\nefgh\n"
+    assert tree_ok(d)
+    assert_matches_rebuild(d)
+}
+
+test "tail pending then undo redo and remote apply stay exact" {
+    let d = Doc.new_from_text(1u32, "base")
+    let _ = d.append_local("X")
+    let _ = d.append_local("Y")
+    assert d.stats().tail_pieces == 2u64
+    assert d.undo()
+    assert d.text() == "baseX"
+    assert d.stats().tail_pieces == 0u64
+    assert d.undo()
+    assert d.text() == "base"
+    assert d.redo()
+    assert d.text() == "baseX"
+    let _ = d.append_local("Z")
+    assert d.text() == "baseXZ"
+    let other = Doc.new_from_text(2u32, "base")
+    let _ = other.insert_local(4u64, "!")
+    let ops = other.take_outbox()
+    assert d.apply_transaction(ops)
+    assert d.text().contains("!")
+    assert d.stats().tail_pieces == 0u64
+    assert tree_ok(d)
+    assert_matches_rebuild(d)
+}
+
+test "compaction retains remote inactive deletes that may be redone" {
+    let owner = Doc.new_from_text(1u32, "abcdef")
+    let _ = owner.delete_local(2u64, 4u64)
+    let ops = owner.take_outbox()
+    let observer = Doc.new_from_text(2u32, "abcdef")
+    assert observer.apply_transaction(ops)
+    assert observer.text() == "abef"
+    // Owner's local undo yields an inactive delete; observer sees the undo.
+    assert owner.undo()
+    let undo_ops = owner.take_outbox()
+    assert observer.apply_transaction(undo_ops)
+    assert observer.text() == "abcdef"
+    // Observer must retain the remote-owned delete because the owner may redo it.
+    assert observer.compact([]) == 0u64
+    assert observer.delete_count() == 1u64
+    // Owner's local compaction cannot drop the delete while it is in redo.
+    assert owner.compact([]) == 0u64
+    assert owner.delete_count() == 1u64
+    // If the owner clears redo with a new edit, its own inactive delete may go.
+    let _ = owner.insert_local(0u64, "Z")
+    let extra = owner.take_outbox()
+    assert owner.compact([]) >= 1u64
+    assert extra.len() == 1u64
+    // A delayed redo record on the observer still converges with a replica that
+    // retained the delete until an acknowledged retirement contract is added.
+    assert observer.text() == "abcdef"
+}
+
+test "indexed anchor resolution matches exact tree oracle" {
+    let d = Doc.new_from_text(1u32, "root\n")
+    let st = 314159265u64
+    let step = 0u64
+    while step < 45u64 {
+        let st2 = st.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let n = d.byte_len()
+        let choice = (st2 >> 32u64) % 12u64
+        if choice < 6u64 || n == 0u64 {
+            let pos = (st2 >> 8u64) % (n + 1u64)
+            let ins = match (st2 >> 16u64) % 3u64 {
+                0u64 => "q",
+                1u64 => "rs",
+                _ => "\n",
+            }
+            let _ = d.insert_local(pos, ins)
+        } else if choice < 10u64 {
+            let a = (st2 >> 8u64) % n
+            let remain = n - a
+            let span = if remain < 6u64 { remain } else { 6u64 }
+            let b = a + 1u64 + ((st2 >> 16u64) % span)
+            let _ = d.delete_local(a, b)
+        } else if choice == 10u64 {
+            let _ = d.undo()
+        } else {
+            let _ = d.redo()
+        }
+        // Probe anchors for every fragment at interesting offsets.
+        let fi = 0u64
+        while fi < d.frags.len() {
+            let f = d.frags[fi]
+            let flen = f.text.len()
+            let offs: Vec<u32> = [0u32, (flen / 2u64).to_u32(), flen.to_u32()]
+            for off in offs {
+                let a = Anchor { frag: .Some(f.id), offset: off, bias_right: false }
+                let b = Anchor { frag: .Some(f.id), offset: off, bias_right: true }
+                assert d.resolve(a) == resolve_exact(d, a)
+                assert d.resolve(b) == resolve_exact(d, b)
+            }
+            fi += 1u64
+        }
+        step += 1u64
+        st = st2
+    }
+    let anchors: Vec<Anchor> = []
+    let fi = 0u64
+    while fi < d.frags.len() {
+        let f = d.frags[fi]
+        anchors.push(Anchor { frag: .Some(f.id), offset: 0u32, bias_right: true })
+        anchors.push(Anchor { frag: .Some(f.id), offset: f.text.len().to_u32(), bias_right: false })
+        fi += 1u64
+    }
+    let many = d.resolve_many(anchors.clone())
+    let j = 0u64
+    while j < anchors.len() {
+        assert many[j] == resolve_exact(d, anchors[j])
+        j += 1u64
+    }
+}
+
+test "rejected transaction leaves state untouched" {
+    let d = Doc.new_from_text(1u32, "abcdef")
+    let before_vv = d.version_vector()
+    let before_frags = d.fragment_count()
+    let before_nodes = d.node_count()
+    let before_outbox = d.take_outbox().len()
+    let good = InsertOp {
+        id: FragmentId { actor: 2u32, seq: 1u64 },
+        edit: EditId { actor: 2u32, seq: 1u64 },
+        actor: 2u32,
+        seq: 1u64,
+        parent: Anchor.root(),
+        text: "OK",
+        lamport: 5u64,
+    }
+    let bad = InsertOp {
+        id: FragmentId { actor: 2u32, seq: 2u64 },
+        edit: EditId { actor: 2u32, seq: 2u64 },
+        actor: 2u32,
+        seq: 2u64,
+        parent: Anchor.root(),
+        text: "BAD",
+        lamport: 0u64,
+    }
+    let ops: Vec<Op> = [Op.Insert { op: good }, Op.Insert { op: bad }]
+    assert !d.apply_transaction(ops)
+    assert d.text() == "abcdef"
+    assert d.fragment_count() == before_frags
+    assert d.node_count() == before_nodes
+    assert d.version_vector().get(2u32) == 0u64
+    assert d.version_vector().get(0u32) == before_vv.get(0u32)
+    assert d.take_outbox().len() == before_outbox
+}
+
+test "seeded local edits with snapshots and rebuild oracle" (seed: u64) {
+    let d = Doc.new_from_text(1u32, "seed\ntext")
+    let model: Vec<u8> = []
+    let mi = 0u64
+    while mi < 9u64 {
+        model.push("seed\ntext".byte(mi))
+        mi += 1u64
+    }
+    let st = seed.wrapping_mul(2862933555777941757u64).wrapping_add(3037000493u64)
+    let step = 0u64
+    while step < 120u64 {
+        let st2 = st.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let choice = (st2 >> 32u64) % 10u64
+        if choice < 6u64 || model.len() == 0u64 {
+            let pos = (st2 >> 8u64) % (model.len() + 1u64)
+            let ins = match (st2 >> 16u64) % 4u64 {
+                0u64 => "a",
+                1u64 => "bc",
+                2u64 => "\n",
+                _ => "XYZ",
+            }
+            let _ = d.insert_local(pos, ins)
+            model_insert(mut model, pos, ins)
+        } else {
+            let a = (st2 >> 8u64) % model.len()
+            let stay = model.len() - a
+            let span = if stay < 8u64 { stay } else { 8u64 }
+            let b = a + 1u64 + ((st2 >> 16u64) % span)
+            let _ = d.delete_local(a, b)
+            model_delete(mut model, a, b)
+        }
+        assert d.text() == oracle_text(model)
+        assert d.byte_len() == model.len()
+        assert tree_ok(d)
+        if step % 17u64 == 0u64 {
+            let snap = d.snapshot()
+            assert d.text() == oracle_text(model)
+            assert d.text_at(snap) == oracle_text(model)
+            assert_matches_rebuild(d)
+        }
+        step += 1u64
+        st = st2
+    }
+}
+
+test "seeded multi-replica randomized delivery converges" (seed: u64) {
+    let base = "zero\none\ntwo\nthree\n"
+    let a = Doc.new_from_text(1u32, base)
+    let b = Doc.new_from_text(2u32, base)
+    let c = Doc.new_from_text(3u32, base)
+    let st = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+    let step = 0u64
+    while step < 60u64 {
+        let st2 = st.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let which = (st2 >> 8u64) % 3u64
+        let choice = (st2 >> 16u64) % 12u64
+        if which == 0u64 {
+            do_random_edit(mut a, st2, choice)
+        } else if which == 1u64 {
+            do_random_edit(mut b, st2, choice)
+        } else {
+            do_random_edit(mut c, st2, choice)
+        }
+        step += 1u64
+        st = st2
+    }
+    let all: Vec<Op> = []
+    for op in a.take_outbox() { all.push(op.clone()) }
+    for op in b.take_outbox() { all.push(op.clone()) }
+    for op in c.take_outbox() { all.push(op.clone()) }
+    // Fisher-Yates shuffle driven by seed.
+    let sh = seed.wrapping_mul(11400714819323198485u64).wrapping_add(1u64)
+    let i = all.len()
+    while i > 1u64 {
+        let sh2 = sh.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let j = (sh2 >> 16u64) % i
+        let tmp = all[i - 1u64].clone()
+        all.items.set(i - 1u64, all[j].clone())
+        all.items.set(j, tmp)
+        sh = sh2
+        i -= 1u64
+    }
+    let r1 = Doc.new_from_text(11u32, base)
+    let r2 = Doc.new_from_text(12u32, base)
+    for op in all {
+        let _ = r1.apply_remote(op.clone())
+        let _ = r1.apply_remote(op.clone())
+        let _ = r2.apply_transaction([op.clone()])
+    }
+    assert r1.text() == r2.text()
+    assert r1.byte_len() == r2.byte_len()
+    assert r1.line_count() == r2.line_count()
+    let fi = 0u64
+    while fi < r1.frags.len() {
+        let f = r1.frags[fi]
+        let off = Anchor {
+            frag: .Some(f.id),
+            offset: (f.text.len() / 2u64).to_u32(),
+            bias_right: true,
+        }
+        assert r1.resolve(off) == r2.resolve(off)
+        fi += 1u64
+    }
+}
+
+test "known set ranges merge and preserve gap coverage" {
+    let k = KnownSet.new()
+    assert k.insert(2u32, 2u64)
+    assert !k.insert(2u32, 2u64)
+    assert k.prefix(2u32) == 0u64
+    assert k.has(2u32, 2u64)
+    assert k.insert(2u32, 4u64)
+    assert !k.has(2u32, 3u64)
+    assert k.insert(2u32, 3u64)
+    assert k.prefix(2u32) == 0u64
+    assert k.has(2u32, 4u64)
+    assert k.insert(2u32, 1u64)
+    assert k.prefix(2u32) == 4u64
+    assert k.insert(1u32, 7u64)
+    assert k.prefix(1u32) == 0u64
+    assert k.insert(1u32, 6u64)
+    assert k.prefix(1u32) == 0u64
+    assert k.insert(1u32, 1u64)
+    assert k.prefix(1u32) == 1u64
+    let vv = VersionVector.new()
+    vv.set(1u32, 3u64)
+    vv.set(1u32, 2u64)
+    vv.set(2u32, 5u64)
+    assert vv.get(1u32) == 3u64
+    assert vv.get(2u32) == 5u64
+    let from_vv = KnownSet.from_version(vv)
+    assert from_vv.has(2u32, 5u64)
+    assert from_vv.has(2u32, 1u64)
+    assert from_vv.prefix(2u32) == 5u64
+}

@@ -2,8 +2,4 @@
 /result-*
 /.direnv
 **/.blood/
-spikes/tyxt-lua/lua54/vendor/
-spikes/tyxt-lua/lua54/build/
-spikes/tyxt-lua/luajit/vendor/
-spikes/tyxt-lua/luajit/build/
 /.opencode
