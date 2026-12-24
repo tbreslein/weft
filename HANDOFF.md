@@ -1,292 +1,304 @@
-# Weft handoff — CRDT rope in Blood
+# Weft handoff — current state and remaining work
 
-Weft is the standalone, open-source CRDT rope library for Tyxt (MIT). The
-working name during design was `tyxt-rope`; the generic project name is now
-**Weft**. Keep the rope API decoupled from Tyxt editor concepts: Tyxt is the
-first consumer, not a dependency.
+Date: 2026-12-24. This supersedes the earlier baseline handoff. The current
+implementation is in `weft.blood`; `README.md` is the current public API/user
+documentation. Two historical design references remain in `research/`
+(`consolidated-architecture.md`, `consolidated-validation-roadmap.md`); they
+are marked historical and may contain stale line numbers/baselines.
 
-Reference spike implementation and evidence (same machine):
+## 1. Current state
 
-- Repo: `/home/tommy/Projects/tyxt`
-- Spike source/tests/bench/README: `/home/tommy/Projects/tyxt/spikes/tyxt-rope/`
-  (`rope.blood`, `rope_tests.blood`, `convergence_tests.blood`, `bench.blood`,
-  `package.blood`, `README.md`; committed at `de2ef37`, docs in `691a406`).
-- Design and locked context:
-  `/home/tommy/Projects/tyxt/ROPE.org`,
-  `/home/tommy/Projects/tyxt/DESIGN.org` §2/§4/§6/§11/§12/§15,
-  `/home/tommy/Projects/tyxt/PROTOCOL.org` §4/§9.
-- Toolchain: Blood 0.0.20 pinned in `flake.nix` (the flake patches Linux
-  binaries and reseals `std-store` from the matching Blood source, so
-  `nix develop` provides a working `blood`). Tested host: Linux x86_64,
-  clang 21. The flake targets aarch64-darwin, x86_64-linux, aarch64-linux;
-  arm64 was not exercised. The current `flake.nix` description still says
-  Tyxt and `.gitignore` has leftover `spikes/tyxt-lua/...` paths from the
-  scaffold copy — clean those when setting up the package.
+Weft is a standalone Blood CRDT rope library (MIT) intended for Tyxt. Package
+manifest is at the repo root (`package.blood`, name `weft`, Blood 0.0.20 via
+`flake.nix`). Files:
 
-## What the spike proved (14/14 tests passing)
+- `weft.blood` — library implementation (~5.0k lines) + 2 inline tests.
+- `weft_tests.blood` — 49 additional tests (51 total declarations; 3 are
+  seeded and sweep 8 seeds by default).
+- `bench.blood` — entry `weft.main` benchmark plus public `bench_*` workload
+  helpers for owned paste, remote batches, undo/redo, range/line queries,
+  snapshot/compaction and interleaved edit+resolve.
+- `README.md` — current public API, architecture, benchmark and known limits.
+- `research/consolidated-architecture.md` — historical design details for
+  deferred items (coalescing, placement index, snapshot GC, wire/Fugue etc).
+- `research/consolidated-validation-roadmap.md` — historical invariants I1–I12,
+  test matrix and benchmark workloads (used as a checklist; baseline/layout
+  references are stale).
 
-Test command in the spike package: `blood test` (with `caps: [.Clock, .Stdio]`
-and `test_caps: [.Clock]`). Covered:
+Verified commands (Linux x86_64, Blood 0.0.20):
 
-- empty doc, append/middle insert, visible byte length, newline/line count,
-  UTF-8 byte offsets;
-- randomized local edits against a `Vec<u8>` oracle (fixed-seed LCG, 120
-  steps);
-- concurrent inserts at the same anchor converge regardless of delivery order;
-- delete-vs-concurrent-insert inside the deleted range survives and converges
-  (`abcdef`, delete `[2,4)`, concurrent insert `XY` at 3 → `abXYef` on both
-  replicas);
-- owner-scoped undo/redo across two actors converges; actor A's undo does not
-  touch actor B's edit; concurrent redo of disjoint edits commutes;
-- three replicas with inserts, deletes, undo and redo delivered forward,
-  reverse and interleaved converge to identical text, line count and anchor
-  resolutions;
-- snapshots remain stable while the document appends/edits;
-- basic compaction with pinning (only inactive/unprotected deletes drop);
-- 1,000,000-line / 12,000,000-byte open, line index and text length.
+```sh
+nix develop -c blood check
+nix develop -c blood test                 # 51 passed
+nix develop -c blood test --release       # 51 passed
+nix develop -c blood test --seeds 0:100 -k seeded   # 100 seeds each passed
+nix develop -c blood test --release --asan         # 51 passed
+nix develop -c blood test --release --ubsan        # 51 passed
+nix develop -c blood build weft.main -o /tmp/weft-bench && /tmp/weft-bench
+nix develop -c blood profile weft.main --release --alloc
+```
 
-Benchmark baseline (Linux x86_64, Blood 0.0.20 release build, 3 runs):
+Current reference benchmark (Linux x86_64, Blood 0.0.20, release default,
+representative runs):
 
 ```
-open_1m_lines_ms=1 withinBudget=true
-type_10000_chars_total_us=2393..2783 per_keystroke_ns=239..278
-materialize_12mb_ms=1
-fragments=10001 nodes=41496
+open_1m_lines_ms=0 withinBudget=true
+type_10000_chars_total_us=539..679  per_keystroke_ns=53..67
+materialize_12mb_ms=0
+fragments=10001 nodes=192
+flush_tail_ms=0
+random_edits_2000_us=4011..4216
+anchor_resolve_1000_us=2606..2961
+typing_runs=2 typing_tail_pieces=2 typing_allocs=10057 typing_buffer_copies=0
+final_nodes=54318 final_fragments=10997 final_runs=998
+paste_owned_64kb_us=13..14
+remote_batch_400_us=1090..1125
+undo_redo_500_us=312..317
+queries_1000_us=1075..1141
+snapshot_compact_200_us=170..189
+interleaved_edit_resolve_200_us=329..358
 checks_ok=true
 ```
 
-That is a 12 MB, 1M-line document in one fragment, then 10k sequential append
-characters through the incremental B-tree append path (each character is a
-separate fragment — no coalescing yet). General non-append edits rebuilt the
-rope from all fragments, so this is not a general-edit latency claim.
+Profile (`blood profile weft.main --release --alloc`, expanded benchmark):
+`~125K allocs`, `~91 MiB cumulative`, `~13K buffer copies`, wall ~15 ms,
+instrumentation RSS ~37.5 MiB. Compared with the pre-change baseline
+(`~147K allocs` / `~642 MiB` / `~49K` copies on the original benchmark, and
+~147-160 ns/key; original spike was ~250 ns/key and 41,496 nodes): typing is
+~2-4x faster per keystroke, coalesces 10k public logical fragments into 2
+physical runs/2 tail pieces/192 B-tree nodes, typing allocs are ~10K with zero
+buffer copies in the typing loop, random edits retain ~54K arena nodes (for
+snapshots) instead of ~63K with deletion path allocation cleanup, and anchor
+resolution no longer rebuilds an O(F) placement array. The expanded benchmark
+profile is lower in allocs/copies despite running additional workloads.
 
-## Spike data model and mechanics (what worked)
+## 2. Current architecture and rules that must not regress
 
-- **IDs / clocks**: `ActorId = u32`, `Lamport = u64`, `Seq = u64`.
-  `FragId { actor, seq }`, `EditId { actor, seq }`. Spike uses a single
-  `next_seq` per actor for inserts, deletes and undo records; lamport increments
-  locally and `max`es on remote apply.
-- **Fragment**: immutable inserted text + `FragId`, edit id, parent `Anchor`,
-  lamport. Fragments are never mutated/deleted (except future compaction).
-- **Anchor**: `{ frag: Option<FragId>, offset: u32, bias_right: bool }`.
-  `None` anchors the virtual root. Anchors resolve against visible pieces;
-  bias chooses before/after children inserted at the same fragment offset.
-- **Insertion ordering**: insertion fragments form a tree under their parent
-  anchor. Children at the same parent offset sort by
-  `(lamport desc, actor desc, seq desc)`; DFS emits text/anchors deterministically
-  and out-of-order delivery works because the tree is recomputed from parent
-  refs. Concurrent insertions at one anchor are deterministic.
-- **Delete op**: stores concrete target spans `{ frag: FragId, start, end }`
-  captured from the visible text at creation plus the deleter's
-  `VersionVector` (actor → highest seq). A fragment/range is tombstoned by an
-  active delete only if the delete's version vector covers the fragment's
-  creation `(actor, seq)`. Thus a delete does not tombstone a concurrent insert
-  it never saw; a later delete containing unseen target fragments works when
-  they arrive. Note: this concrete-span op differs from `ROPE.org`'s draft
-  `targets: [{anchor, len}]`; reconcile the wire/API shape deliberately.
-- **Undo visibility**: no mutations/erasure. `UndoOp` carries per-`EditId`
-  absolute counts ordered by LWW `(lamport, actor)` (ordered logs in the doc
-  say highest lamport; spike tie-breaks actor). Insertion is visible iff its
-  undo count is even and no active delete covers it; deletion is active iff its
-  undo count is even. Local undo/redo pops/pushes transactions on that actor's
-  stacks and emits replicated `UndoOp`s; a new local transaction clears redo.
-  Only the owner of an edit should toggle it (spike relies on local stacks but
-  does **not** validate owner on remote `UndoOp`).
-- **Visible rope B-tree**: arena (`Vec<Node>`) of leaf/internal nodes; leaves
-  hold `Piece { frag_idx, start, end, lines }`; internal nodes cache summed
-  visible bytes/newlines. Append path-copies nodes into the arena and splits
-  leaves (32 pieces / 16 KiB) / internal nodes (16 kids). `Piece` chunks split
-  long fragment ranges at 4 KiB. Node/piece metadata gives O(1) root byte/line
-  totals. Node/index sharing works because arena nodes are never mutated after
-  creation. Snapshots are just `{ root, bytes, lines }` indices into the arena;
-  appending later preserves old roots.
-- **Compaction (basic)**: drops a `DeleteOp` only when it is inactive (undone)
-  and its edit id is not in live undo/redo stacks or caller-supplied pins;
-  rebuilds the rope if anything was dropped. No general tombstone GC or memory
-  reclamation yet.
-- **Outbox**: local ops (`apply_insert`/`apply_delete`/`apply_undo`) are pushed
-  to `Doc.outbox`; `take_outbox` drains them for tests/sync.
+### Identity and ordering
+- `ActorId=u32`, `Seq=u64`, `Lamport=u64`; `FragmentId`/`EditId`/`TransactionId`
+  are `{actor,seq}`. One seq per op; local `next_seq` increments across
+  inserts/deletes/undo/redo/abort. Actor `0` is initial source content; actor
+  `0` base fragment is always `seq=1`.
+- Logical fragments are immutable inserted text with `FragmentId`, `EditId`,
+  parent `Anchor`, and `Lamport`. Children are indexed per parent logical id
+  in sorted order: parent offset asc, then `(lamport desc, actor desc, seq
+  desc)`. `Children { first: u32, rest: Vec<u32> }` keeps single-child parent
+  lists allocation-free. All fragment/tree traversals are iterative.
+- Ordering is intentionally still the original RGA-like parent-anchor tree.
+  Do not change ordering without a protocol-versioned decision and interleaving
+  characterization tests (Fugue/FugueMax remain deferred).
 
-Read `spikes/tyxt-rope/rope.blood` for the exact prototype (~980 lines).
+### Typing-run coalescing and physical fragments
+- `Doc.frags` holds physical `Fragment` records (runs). Each has first logical
+  `id`/`edit`, parent of first logical, first `lamport`, an append-only
+  `std.bytes.Bytes` text buffer, `seq_len`, and cumulative `edit_ends` for
+  `seq_len>1` (empty for single logical fragments).
+- `Doc.run_ranges: Vec<RunRange>` is the sorted active `(actor, seq_start,
+  seq_len) -> frag idx` range index. Historical split records remain in
+  `frags` (needed by old snapshot pieces) but are removed from `run_ranges`.
+- Safe coalescing rule: same actor, consecutive seq, contiguous lamport (+1),
+  parent is the last logical fragment end with matching offset, and neither
+  parent nor new logical id has attached/pending children. Appending extends
+  the run's text/edit bounds and range length without changing public IDs.
+  Only a run's last logical fragment may own children; attaching a child to an
+  interior logical fragment splits the run into prefix/singleton/suffix
+  physical records and reconstructs the exact insertion chain (middle/suffix
+  parent anchors/lamports/priorities reconstructed deterministically).
+- `fragment_count()`/`Stats.fragments` count logical fragments; `run_count()`
+  /`Stats.runs` count active physical runs. `fragment_exists` checks active
+  logical range. Old snapshot pieces retain physical frag indices/text ranges;
+  stale split records remain readable.
+- Undo/visibility partition a run by logical ranges via `edit_ends`; logical
+  delete targets clamp to the target logical fragment length and map to
+  run-relative absolute offsets. Pending targets keyed by logical `FragmentId`
+  resolve when the target logical fragment/run arrives.
 
-## Known spike shortcuts, bugs and missing pieces (fix in Weft)
+### Gap-safe versioning and validation
+- `VersionVector` is sorted by actor and mutated in place; it is the
+  **contiguous applied prefix**, not max seq. `KnownSet` stores exact observed
+  `(actor,seq)` as sorted disjoint non-adjacent inclusive ranges. `accept_id`
+  inserts into `KnownSet`, then advances `VersionVector` to
+  `KnownSet.prefix(actor)` only.
+- `DeleteOp` has `pub observed: KnownSet` (creation snapshot) plus `version`
+  and concrete `targets`. Delete coverage is exact
+  `del.observed.has(frag.actor, frag.seq)` (checked against the logical target
+  `FragmentId`, not the physical run's first id). `valid_delete` rejects targets
+  not covered by `observed` or malformed spans.
+- Invalid ops are rejected before state/seen mutation. `apply_transaction`
+  validates the whole batch before any mutation; duplicate ids are idempotent
+  skips. `apply_remote_ops` skips invalid/duplicate per op. Remote/batch ops
+  now apply incrementally (see visibility section) instead of full rebuild.
+- Undo LWW key is total `(op.lamport, op.actor, op.seq)` against
+  `UndoState {count,lamport,actor,seq}`. Undo validation accepts only changes
+  whose `edit.actor == op.actor`.
+- Local transactions: `begin_transaction`/`commit_transaction`/
+  `abort_transaction`. Single-edit `Transaction` uses `single: Option<EditId>`
+  and empty `edits` to avoid per-keystroke Vec allocation; multi-edit uses
+  `edits`. `abort_transaction` emits a replicated hiding `UndoOp` and does not
+  enter redo history.
 
-Do not promote the spike as-is. Specific issues seen while writing it:
+### Cached visibility and incremental apply
+- `Doc.frag_hidden: Vec<Vec<(u32,u32)>>` caches merged sorted clamped hidden
+  byte intervals per physical fragment; `Doc.frag_dirty` plus
+  `dirty_frags` track fragments needing recomputation. `refresh_visibility`
+  recomputes from raw state: undone logical edits from `undo_state` plus active
+  observed delete targets from `Doc.run_targets` (per-physical-fragment target
+  refs). `Doc.pending_targets` holds targets for fragments not yet arrived.
+- New active delete targets merge intervals incrementally with
+  `merge_into_hidden`; undo/visibility changes mark affected fragments dirty
+  and recompute. `compute_fragment_hidden` is the raw oracle used by tests
+  (`hidden_cache_ok`); undo state scanning uses Map key/value views rather than
+  scanning every logical seq.
+- Remote inserts/deletes/undo, local undo/redo/abort use incremental
+  visibility updates: flush tail, capture old affected fragment subtree spans
+  (placement start from ancestor walk + cached visible subtree size), apply
+  state, refresh visibility, re-emit only affected subtrees and splice those
+  ranges into the persistent rope. Affected descendant spans are filtered by
+  ancestor relationship; ambiguous same-position zero-length hidden sibling
+  spans fall back to one rebuild. Structural run splits call rebuild after
+  split; normal coalesced/remote ops do not full rebuild.
+- `Doc.frag_sub` caches visible bytes per physical fragment subtree, with
+  `frag_sub_dirty` propagation to ancestors (`mark_sub_dirty_from`,
+  `ensure_sub`). `resolve_start` walks the active parent chain and sums
+  preceding sibling/root subtree caches; there is no full placement array
+  rebuild after edits. `resolve_exact` remains the iterative tree-walk oracle.
 
-1. **General edits are O(F²) rebuilds.** Only sequential local append is
-   incremental. `insert_local`, `delete_local`, `undo`, `redo`, remote ops and
-   `insert_local` anchor location rebuild by scanning all fragments
-   (`collect_children` scans every fragment per node; recursive DFS; piece list
-   collection) and rebuilding the whole B-tree. Need incremental split/merge/
-   update for arbitrary edits, deletes toggling visibility, undo and remote ops.
-2. **B-tree never deletes or balances beyond append splits.** Deletes only hide
-   at rebuild; no leaf/internal merge or rebalancing; arena grows with every
-   path copy and never reclaims old nodes. 10k appends produced 41,496 nodes.
-   Decide whether Weft uses arena snapshots with explicit GC/compaction or
-   Blood `Shared<T>`/atomic-RC nodes (Tyxt design mentions Arc-shared CoW;
-   Blood has no hidden RC; evaluate). Set memory budgets and measure.
-3. **Snapshot is only a tree root.** It does not capture fragments, delete ops,
-   version vector, undo/visibility state or op history; no serialization of
-   snapshots/ops/undo records. `text_at` uses current `doc.frags` (new arrays
-   later could break root reuse assumptions). Also no chunking/encoding for
-   reconnect.
-4. **Anchor resolution is O(pieces) and anchor creation scans all pieces.**
-   `resolve` and `locate_anchor` collect/iterate all pieces; needs indexed
-   anchor/fragment lookup and range queries for cursor/selection/proposal use.
-   Bias behavior is only lightly tested; deletion/hidden-target resolution
-   semantics are not fully specified.
-5. **Deletion visibility scan is O(F × D).** Every rebuild scans every delete
-   and target for every fragment; needs indexed delete/tombstone coverage in
-   tree/fragment metadata, plus efficient merging of overlapping targets.
-6. **`last_frag` heuristic is fragile.** `rebuild` picks the last visible
-   piece's fragment (or last fragment index if none visible), which can be
-   wrong if the tail is tombstoned or fragments have children; local append
-   chains depend on it. Maintain the true last-in-sequence fragment via the
-   tree, not a heuristic.
-7. **No coalescing.** 10k typed chars produced 10k fragments/41k nodes. Tyxt
-   requires typing-run coalescing while keeping per-transaction/edit undo ids
-   and anchor splits correct. Design how a run holds multiple edit ids/ranges
-   and how splits/coalescing interact with snapshots, anchors and undo; measure
-   memory under long sessions.
-8. **Transactions are minimal.** Local API creates one single-edit transaction
-   per call; no explicit multi-op transaction boundary, batch apply, atomic
-   rollback/abort, or multi-buffer transaction groups. Tyxt needs multi-edit/
-   multi-selection commands and proposal apply as one reviewing-actor
-   transaction spanning buffers (one undo entry; one undo/redo covers all
-   buffers), with stable per-op edit ids.
-9. **Validation/owner rules are incomplete.** Remote `UndoOp` is not checked
-   against edit ownership; insert/delete op validation (actor seq/lamport,
-   parent anchor existence, duplicate ids, idempotence under replay, malformed
-   spans) is minimal. Spike's `seen` map is keyed by `EditId`; need exact op
-   identity/idempotence including transactions and undo record IDs. Undo LWW
-   semantics for concurrent same-edit toggles should match the documented rule
-   and be property-tested.
-10. **Op/target schema and version vectors need a deliberate API/wire contract.**
-    `DeleteOp` currently stores resolved fragment spans + version vector, while
-    `ROPE.org` sketches anchors+len targets. Decide canonical op representation,
-    anchor resolution at creation/apply, scope of version vectors, and
-    serialization compatible with Tyxt protocol (MessagePack/JSON shapes still
-    open in Tyxt `ROPE.org`/`PROTOCOL.org`).
-11. **Compaction/pinning is incomplete.** Only drops inactive delete ops not in
-    local undo/redo/pins. Missing acknowledged-version-vector tombstone GC,
-    text/delete retention while undo/history/comments/proposals/anchors need it,
-    anchor lifetime/pin policy, snapshot/cache pinning, persistent-undo opt-in
-    interaction, memory reclamation, and metrics. Spike `mark stale`/review
-    proposal anchors may need lookup after compaction.
-12. **No mmap-backed file leaves / lazy loading / encoding support.** File open
-    copies the whole source into one owned `str` fragment and immediately
-    chunks it into pieces. Tyxt targets instant 1M-line open and large-file
-    memory behavior: design mmap-backed leaves (or source-backed ranges),
-    lazy loading, invalidation on disk change, and explicit external-reload/
-    epoch semantics (system actor or replace-all ops).
-13. **Minimal index/query API.** Only `text()` (full materialization),
-    `byte_len`, `line_count`, `resolve`, local edit methods. Missing byte/
-    char/line conversions, line index queries, range/slice/iteration of visible
-    chunks, decoration/overlay range APIs, selection-friendly anchor creation,
-    find/search hooks, `char` metadata if needed (ROPE mentions visible chars
-    and newlines; spike caches bytes/newlines only).
-14. **UTF-8/UTF-16 specifics.** Buffers are UTF-8 bytes and positions are byte
-    offsets; spike tests byte offsets but has no char/grapheme helpers. Host
-    core owns UTF-8 validation/grapheme/display width; Weft should define what
-    byte offsets/slices guarantee and keep source bytes intact (including
-    invalid bytes during intermediate edits if applicable).
-15. **Memory/GC accounting.** Arena grows monotonically; no `Debug`/stats for
-    fragments/deletes/nodes/bytes; `Node`/`Fragment` clones deep-copy Vec fields
-    in places (`node.clone()`), which is a hidden performance cost; `String`/
-    `Vec` copies in `frags`/ops. Need profiling and budget checks.
-16. **Recursion depth.** DFS over fragment children and rope traversal is
-    recursive; deep insertion chains (e.g. typing a chain of nested anchors)
-    can overflow the stack. Need iterative traversal or bounded recursion.
-17. **No full property/fuzz suite.** Only one fixed-seed local model test and
-    three-replica deterministic scenarios. Need randomized multi-replica op
-    generation, interleavings/partitions, duplicate/reordered delivery,
-    arbitrary anchors/undo/delete cases, and shrinking/model checks (Tyxt uses
-    `pkg/verify`? Blood `blood test --fuzz`/verify could help). External
-    Loro/yrs/Zed runs were not done; use as oracles only, no runtime dependency.
-18. **No persistence/reconnect handshake.** Tyxt sync is snapshot at a version
-    marker + ordered live ops, no general anti-entropy/durable op log. Weft
-    needs snapshot/op encoding, version-marker semantics, and pending-op replay
-    support in coordination with Tyxt protocol (not in this spike).
-19. **No locking/thread model.** Single-writer replica per actor; server/client
-    ownership and thread affinity are external. Document what Weft guarantees
-    (single-threaded replica handle, immutable shared snapshots) and decide
-    whether snapshots can cross threads/processes.
-20. **Bench coverage is narrow.** Only 1M-line open, 10k append, full
-    materialization. Need random edits, delete/undo, anchor resolution, line
-    queries, multiple selections, large file open with mmap, snapshot/copy cost,
-    compaction, memory, and multi-replica apply.
+### Visible rope B-tree and tail
+- Constants: `LEAF_MAX=64`, `INT_MAX=32`, `LEAF_BYTES=65536`, `PIECE_CHUNK=8192`.
+- `Piece` is 16 bytes: `{frag_idx:u32,start:u32,end:u32,lines:u32}` (line counts
+  fit u32 because pieces are bounded by `PIECE_CHUNK`; node totals stay u64).
+- `Node` has `leaf:bool`, `height:u8`, `items`, `kids`, cached `bytes`, `lines`.
+  Nodes are immutable in an append-only `Vec<Node>` arena; old roots stay valid
+  for snapshots. `EMPTY=0xFFFFFFFF` is an internal split/concat sentinel only;
+  `Doc.root` is always concrete.
+- Local append pushes/coalesces tail pieces with `tail_end`/`tail_line_end`
+  cumulative byte/line prefix arrays; it does not path-copy the B-tree per
+  keystroke. Tail is flushed by `snapshot`, middle insert/delete and incremental
+  remote/undo updates; cleared by rebuild.
+- All read paths include pending tail; tail offset/line queries binary-search
+  prefix arrays (`tail_index_of_byte`/`tail_index_of_line`). `anchor_at` and
+  `locate_anchor` map run byte offsets to logical fragment IDs/offsets at
+  internal boundaries to preserve both biases.
+- Local middle `insert_local`/`delete_local` use persistent `split_tree` /
+  `concat_nodes` / `splice_tree` with `collapse_root`; deletes with empty new
+  pieces use `drop_prefix_tree` to avoid constructing discarded middle
+  subtrees. Underflow borrow/merge rebalancing remains lax (underfull leaves
+  may remain).
+- `emit_all_pieces` traverses physical runs: prefix text before the last
+  logical fragment, then last logical text interleaved with children attached
+  to the last logical id. Run text emission uses cached hidden intervals.
+- `Doc.append_local_owned(move text)` / `insert_local_owned(offset, move text)`
+  consume input text; borrowed variants clone for the public op shape. Outbox
+  still retains one public `InsertOp` per local edit.
 
-## What Tyxt needs from Weft before integration
+### Snapshots, compaction and GC
+- `Snapshot { slot:u32, epoch:u32, bytes, lines, version }` references a root
+  slot (`Doc.snap_roots: Vec<RootEntry { root, epoch, live }>`); released slots
+  are reused with a new epoch. `snap_root` validates slot/epoch/live; stale or
+  released snapshots return `""`/`0` safely and never alias reused storage.
+  `snapshot_valid` and `release_snapshot` expose explicit liveness/release.
+- `Doc.compact_nodes` iteratively marks nodes reachable from current root plus
+  live snapshot roots, copies them into a dense new node arena with child
+  remapping, updates current root and every live root slot, and returns dropped
+  node count. Snapshot text/line/version data and resolve results are unchanged;
+  current/tail/placement state is not semantically changed.
+- `compact(pins)` drops only inactive (undone) deletes owned by the local actor
+  not protected by live undo/redo stacks or pins; it rebuilds the physical
+  target index and retains remote-owned inactive deletes because the owner may
+  still redo. `compact_with_ack(pins, acked: VersionVector)` accepts an explicit
+  acknowledged retired-history frontier and may drop inactive deletes with
+  `del.seq <= acked.get(del.actor)` when unpinned under that contract. Active
+  deletes, pending targets and fragments are retained. Fragment/text/history
+  GC beyond this is deferred.
 
-Locked context in Tyxt (don't reopen unless real problem):
+### Text/byte semantics and Blood notes
+- Public offsets are UTF-8 bytes. Raw byte ranges are copied from `Bytes` views;
+  `text`/`text_range` return `""` when selected bytes are not valid UTF-8,
+  while `text_bytes`/`text_range_bytes` stay exact. `count_lines` counts `\n`
+  only.
+- `Doc.from_text(actor, move text)` consumes input into a `Bytes` buffer;
+  `new_from_text` clones. `Stats` now has `runs`, `tail_pieces`,
+  `hidden_intervals` in addition to fragments/deletes/nodes/bytes/lines/undo.
+- Blood gotchas retained: no `let mut`; `mut`/`move` must match callee
+  convention; `Vec.view_of_mut` allows in-place run-text extension; avoid
+  holding a view while mutating the same `Doc`; `Map.get_view`/map views avoid
+  clones; `std.mem.take` moves/resets fields; `Bytes.into_str` validates and
+  transfers text output.
 
-- **Editor**: server + clients hold replicas; clients edit local replica and
-  send CRDT ops; canonical server state in Tyxt; no durable CRDT op log;
-  subscribe/reconnect = snapshot at version marker + ordered live ops; no
-  general anti-entropy.
-- **Actors**: each client/UI window and agent session is a single-writer actor;
-  server packages/system actors also edit; actor resume/fencing handled outside
-  Weft, but ops/ids/lamport/seq state must resume cleanly.
-- **Text semantics**: UTF-8 byte offsets at API/host boundary; multiple
-  selections always; anchors are stable cursor/selection/mark/comment/proposal/
-  decoration positions; visible line index in node metadata.
-- **Transactions/undo**: per-actor linear undo/redo stack; owner-scoped
-  visibility undo (undo/redo toggles only own transaction's ops via replicated
-  undo records); concurrent undo/redo by different actors commutes; new local
-  transaction clears actor's redo; reverting another actor's edit is a new
-  compensating transaction, not shared undo; optional persistent undo is future
-  opt-in (must not complicate baseline).
-- **Review/proposals**: review hunks are anchored ranges with base version
-  vectors/digests; accepted hunks apply atomically as one reviewing-actor
-  transaction (possibly cross-buffer), one undo entry; stale validation and
-  audit provenance handled at Tyxt layer but Weft must expose transaction
-  grouping/stable edit ids/op application and anchors.
-- **Performance targets**: warm startup < ~100 ms, keystroke < ~10 ms on large
-  files, instant open of 1M-line files, background search/indexing no UI
-  blocking, smooth streaming; memory bounded/compaction.
-- **Pinning/compaction**: live undo/redo, review comments/proposals, active
-  selections/anchors, snapshots/caches must keep needed tombstones/text alive;
-  sessions are long-lived; compaction/GC policy must be explicit.
+## 3. Remaining work (priority order)
 
-## Suggested Weft library shape (for the next agent to refine)
+### Completed in this pass (keep gates green)
+1. **Incremental visibility/placement (P0/P1 #1)**: cached per-fragment merged
+   hidden intervals, per-fragment active delete target refs with pending target
+   resolution, incremental `merge_into_hidden`, dirty-fragment refresh,
+   per-fragment subtree visible cache with lazy ancestor invalidation,
+   ancestor-walk anchor resolution, incremental remote/delete/undo/redo/abort
+   subtree splicing with structural-split/ambiguous rebuild fallbacks. Tests:
+   coalesced split/delete/undo/remote out-of-order, seeded convergence, anchor
+   oracle vs exact, hidden-cache oracle, interleaved edit+resolve benchmark.
+2. **Typing-run coalescing (P1 #2)**: safe sequential run extension with
+   `edit_ends` per-edit bounds, deterministic run splitting on interior child
+   attachment, public IDs/anchors/per-edit undo/delete preserved, tail piece
+   coalescing, out-of-order/duplicate/invalid-UTF-8/snapshot/long-session tests
+   and seeded multi-replica convergence.
+3. **Snapshot ownership/GC and acknowledged compaction (P1 #3)**:
+   root slots + epoch/live liveness, `release_snapshot`/`snapshot_valid`, safe
+   stale returns, `compact_nodes` mark-copy arena GC, explicit
+   `compact_with_ack` retired-history frontier for inactive deletes while
+   retaining remote-owned inactive deletes by default. Tests cover reuse/no
+   alias, snapshot text/resolve across compaction, remote redo convergence and
+   ack/pin behavior. (Fragments/text/undo-history GC and shallow/checkpoint
+   contracts remain deferred.)
+4. **B-tree splice/concat allocation cleanup (#4)**: direct
+   `drop_prefix_tree` deletion (no discarded middle tree), avoided internal
+   `kids` clone in `split_tree`; final arena nodes for 2k random edits dropped
+   from ~63k to ~54k with benchmark/profile evidence. Underflow borrow/merge
+   and layout/arity tuning were intentionally not changed without a paired
+   win; current constants remain 64/32/64KiB/8KiB.
+5. **Tail/query and owned paste cleanup (#5)**: cumulative tail byte/line
+   prefix arrays with binary search, coalesced tail pieces, owned local paste
+   APIs, hidden-interval-aware emission, reduced temporary allocations.
+6. **Validation/benchmark harness (#6)**: added layout/allocation/buffer-copy
+   gates, hidden-cache oracle, seeded coalesced convergence test, expanded
+   test count to 51, `bench_*` helpers plus extra benchmark lines, verified
+   `--asan`/`--ubsan`, 100 seeded cases per seeded test, and profile alloc
+   report.
 
-Keep it a reusable Blood library, not Tyxt-shaped:
+### Still remaining / explicitly deferred
+7. **Wire/snapshot/op serialization + actor table** — deferred until Tyxt
+   `PROTOCOL.org`/`ROPE.org` schema agreement. Needs round-trip/malformed
+   decode fuzz for ops/transactions/undo records/snapshots + pending replay,
+   actor-id mapping/uniqueness, explicit idempotence/error rules and wire
+   versioning. Do not freeze provisional in-memory op shapes or `DeleteOp.
+   observed` / `Transaction.single` by accident.
+8. **File/mmap-backed lazy text leaves and reload epochs** — requires `.Fs`
+   capability/lazy source chunks and the storage/GC contract to settle; not
+   started. Needs MemFs/temp-file truncation/invalid-UTF-8/change-while-snapshot
+   tests later.
+9. **Fugue/FugueMax ordering** — current parent-anchor RGA-like ordering has
+   known interleaving limits; changing it requires protocol-versioned migration,
+   origin/right-origin metadata and characterization tests. Do not mix into
+   perf work.
+10. **Further optional work**: B-tree underflow borrow/merge and layout tuning
+    only with paired benchmarks; order-label/segment-index placement if
+    high-fanout/deep-tree profiling motivates it; fragment/text/undo-history GC
+    or shallow checkpoints only with an explicit protocol/ownership contract;
+    persistent history/Eg-walker/per-node RC/cross-thread shared arenas
+    deferred; host-level transaction grouping / typing-grouping window belongs
+    in Tyxt/editor, not Weft. Cross-buffer transaction grouping is host-level.
 
-- Plain data types and free functions/methods per Tyxt/Blood style; hide
-  internal representation. Public vocabulary likely:
-  - `ActorId`, `Seq`, `Lamport`, `FragmentId`, `EditId`, `TransactionId`,
-    `VersionVector`, `Anchor`/`AnchorBias`, `Op`/`Transaction`, `UndoRecord`,
-    `Snapshot`, `Rope`/`Replica`, config/memory stats.
-  - Clone/new/open from text or file source; `open_file`/mmap source eventually.
-  - `text`, `byte_len`, `line_count`, byte/char/line queries, visible range/
-    iterator.
-  - local ops: `insert(anchor/offset, bytes)`, `delete(range/anchor spans)`,
-    explicit transaction begin/commit/abort/batch; remote `apply(op/ops)`;
-    idempotence/out-of-order behavior; outbox/ops access.
-  - anchors: `anchor_at(offset,bias)`, `resolve(anchor)`, fragment/offset
-    anchors; deletion/bias semantics documented.
-  - `undo(actor)`, `redo(actor)` emitting/returning replicated undo records;
-    local stacks; optional transaction identity.
-  - `version_vector`, `snapshot`, restore/serialize; `apply_remote`.
-  - `compact(pins/acked versions)` with metrics.
-- Decide and record:
-  - concrete wire/op schema + anchor representation + delete target encoding;
-  - B-tree arity/leaf sizing/rebuild/merge strategy + CoW allocation model and
-    whether snapshots use arena roots or `Shared<T>`;
-  - coalescing representation for typing runs with per-edit undo/anchor splits;
-  - snapshot serialization/chunking/version marker semantics;
-  - compaction/retention/pinning API;
-  - test/benchmark matrix and model-checking/fuzz harness;
-  - thread/replica ownership and API boundary (Buf/Rope trait vs plain API).
-- Port spike tests as a starting corpus, then expand with proper property/
-  fuzz tests and multi-replica randomized delivery. Keep the reference 1M-line
-  and 10k typing benchmarks plus additional random-edit/delete/undo/anchor
-  benchmarks; measure memory/allocations and node/arena growth.
-- Run external Loro/yrs/Zed comparisons as oracles only if useful; no runtime
-  dependency baseline.
-- Coordinate with Tyxt docs (`ROPE.org`, `PROTOCOL.org`, `DESIGN.org`) when
-  deciding wire/op/undo/snapshot schemas and compaction/pinning contract; do
-  not invent Tyxt protocol details inside Weft without updating/agreeing with
-  Tyxt design.
-- Platform verification: Linux x86_64 only so far; run on Linux arm64 and
-  macOS arm64 eventually (Blood targets all three).
+## 4. Fresh-session workflow
+
+1. Read this file, `README.md`, `weft.blood`, and `weft_tests.blood` first.
+2. Run `nix develop -c blood check && nix develop -c blood test --release` and
+   `nix develop -c blood build weft.main -o /tmp/weft-bench && /tmp/weft-bench`.
+3. For any new change, add a failing invariant/oracle/seeded test first; preserve
+   all §2 semantics and benchmark gates; run default/release tests, seeded
+   `--seeds 0:100 -k seeded`, sanitizer runs where available, and profile with
+   `blood profile weft.main --release --alloc`.
+4. Update `README.md` (public behavior/API/limits) and this handoff as work
+   lands. Keep `research/` historical docs marked historical; don't rely on
+   their line numbers.
+5. Preserve exact current invariants; when trading semantics (ordering,
+   compaction safety, wire shape), document the protocol decision and add
+   explicit migration/version tests.

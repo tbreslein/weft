@@ -2,20 +2,22 @@
 
 Weft is a standalone CRDT rope library for [Blood](https://blood-lang.org/),
 made for Tyxt as its first consumer. MIT licensed. See `HANDOFF.md` for the
-original spike notes and the full Tyxt integration list; see `research/` for
-the cross-language implementation study and optimization roadmap.
+current implementation state, benchmark/profile numbers and remaining work;
+`research/` keeps historical design references (line numbers/baselines may be
+stale).
 
 ## Layout
 
 - `package.blood` — Blood package manifest (`weft`, with clock/stdout caps for
   the benchmark entry).
 - `weft.blood` — library implementation and two inline reference tests.
-- `weft_tests.blood` — unit, convergence, transaction, anchor, snapshot,
-  compaction, UTF-8, seeded randomized, and tree-invariant/oracle tests.
+- `weft_tests.blood` — unit, convergence, transaction, undo/redo, coalescing,
+  anchor, snapshot/GC, compaction, UTF-8, seeded randomized, layout/allocation
+  budget and tree/hidden-cache invariant tests.
 - `bench.blood` — open 1M lines, sequential 10k typing, materialize, tail
-  flush, 2k random edits, and 1k anchor-resolve benchmark.
-- `research/` — Zed/Yjs/Loro/Automerge/Fugue/Diamond/rope/editor/systems/Blood
-  research and the consolidated architecture/roadmap documents.
+  flush, 2k random edits, 1k anchor resolves, plus owned paste, remote batch,
+  undo/redo, range/line queries, snapshot/compaction and interleaved
+  edit+resolve workloads.
 - `flake.nix` — pins Blood 0.0.20 and provides `nix develop -c blood ...`.
 
 ## Data model and performance architecture
@@ -24,7 +26,7 @@ the cross-language implementation study and optimization roadmap.
   `FragmentId` and `EditId` are `{ actor: u32, seq: u64 }`; `TransactionId`
   uses the first edit of a local transaction. Each actor allocates increasing
   `seq` values across inserts, deletes, undo records, and aborted transaction
-  undo records. Actor `0` is the initial source fragment.
+  undo records. Actor `0` is reserved for the initial source fragment.
 - **Gap-safe versioning**: `VersionVector` is a sorted, in-place contiguous
   applied-prefix vector. `KnownSet` stores exact observed `(actor, seq)` ranges
   as sorted disjoint non-adjacent spans. Every op id is checked and inserted
@@ -34,72 +36,92 @@ the cross-language implementation study and optimization roadmap.
   so an out-of-order seq 2 neither advances the public version vector over a
   gap nor lets a delete cover an unseen fragment. Applying an op anytime
   remains supported.
-- **Insertion tree**: every fragment is immutable inserted `str` with a
-  `FragmentId`, `EditId`, parent `Anchor`, and `Lamport`. Children are indexed
-  per parent and sorted by parent offset then `(lamport desc, actor desc, seq
-  desc)`; one-child parent lists store their first child inline without a heap
-  `Vec`. Rebuilds and scans are iterative (no recursion depth limit).
-- **Anchors**: `Anchor { frag: Option<FragmentId>, offset: u32, bias_right:
-  bool }`. `bias_right` resolves after children inserted at that fragment
-  offset; `bias_left` before them. Anchors in hidden/deleted ranges collapse
-  to the visible boundary; anchors on a missing/unconnected parent resolve to
-  `0` until the ancestor arrives. `Doc.anchor_at(offset, bias)` returns an
-  anchor that resolves back to `offset` for both biases, including across the
-  pending typing tail.
-- **Delete ops**: concrete `{ frag, start, end }` spans captured from visible
-  text at creation plus `VersionVector` and `KnownSet`. A delete tombstones a
-  fragment range only when active (even undo count) and observed. Concurrent
-  inserts inside the deleted range survive; a delete arriving before its
-  target works when the target arrives.
+- **Insertion tree**: every logical insertion fragment has immutable
+  `FragmentId`, `EditId`, parent `Anchor`, and `Lamport`; ordering is the
+  deterministic parent-offset + `(lamport desc, actor desc, seq desc)` tree.
+  Children are indexed per parent with the first child inline
+  (`Children { first, rest }`). All fragment-tree traversal is iterative.
+- **Typing-run storage/coalescing**: a physical `Fragment` record may store a
+  linear run of consecutive same-actor logical fragments (`seq_start`,
+  `seq_len`, `edit_ends` cumulative per-edit byte bounds, contiguous
+  `lamport_start + i`, run text in an append-only `Bytes` buffer). Public
+  `FragmentId`/`EditId`/Anchors/delete targets and per-edit undo/delete
+  granularity are never merged. A run is extended only for a contiguous
+  sequential chain with no attached children; attaching a child to an interior
+  logical fragment splits the run into prefix/singleton/suffix physical records
+  and reconstructs the exact insertion chain. Only the last logical fragment
+  of a run may own children. Old snapshots keep their piece ranges and text
+  prefixes stable; stale split records remain only for snapshot reads.
+- **Delete ops and visibility cache**: concrete `{ frag, start, end }` spans
+  clamped to logical fragment length plus `VersionVector`/`KnownSet`. Each
+  active physical fragment caches merged hidden byte intervals (undo-hidden
+  logical ranges plus active observed delete targets); new deletes merge
+  incrementally, and undo/visibility changes mark affected fragments dirty and
+  recompute from raw refs. `hidden_cache_ok` tests compare cached intervals to
+  a fresh recomputation. Pending delete targets are keyed by logical
+  `FragmentId` until the target arrives.
 - **Undo/redo**: owner-scoped replicated visibility. Local undo/redo stacks
-  group `EditId`s into transactions (single-edit transactions avoid allocating
-  an edits vector); an undo record carries absolute per-edit counts ordered by
-  total last-writer-wins `(lamport, actor, op.seq)`. Only edits owned by
-  `op.actor` are accepted; invalid/rejected ops are never marked seen.
-- **Transactions**: `begin_transaction`, local `insert_local`/`delete_local`,
-  then `commit_transaction` groups all edits into one undo/redo entry;
-  `abort_transaction` emits a replicated hiding undo record. `apply_transaction`
-  validates the whole remote batch before mutating anything; duplicate ids are
-  idempotent and skipped. `apply_remote_ops`/`apply_transaction` apply all
-  accepted ops and rebuild at most once for the batch.
-- **Visible rope B-tree**: persistent append-only arena of copy-on-write
-  B-tree nodes (`LEAF_MAX=64`, `INT_MAX=32`, `LEAF_BYTES=64 KiB`,
-  `PIECE_CHUNK=8 KiB`; 16-byte `Piece`). Nodes cache visible bytes and newline
-  counts and carry a height. Local non-append inserts/deletes use persistent
-  `split`/`concat`/`splice` path copying (with root collapse), while sequential
-  `append_local` buffers pieces in a **typing tail** instead of path-copying
-  the tree per keystroke. Tail is flushed into the tree on snapshot, middle
-  insert/delete, or rebuild; all read APIs include pending tail text.
-- **Anchor resolution index**: `resolve`/`resolve_many` lazily build a
-  placement cache (`frame start`, `subtree visible bytes`, per-fragment cached
-  hidden intervals) from the insertion tree/visibility state, giving exact
-  anchor results via cached spans and child subtree lengths instead of
-  walking/allocating frames for every preceding fragment. Local mutations
-  invalidate the cache; a fast path resolves a childless last fragment in O(1)
-  while typing. `resolve_exact` remains the tree-walk oracle in tests.
-- **Rope queries**: `text_range*`, `delete_local` target collection,
-  `line_of_offset`, `offset_of_line`, and `anchor_at` descend cached node
-  totals instead of flattening all pieces. Full materialization preallocates
-  exact capacity and uses `Bytes.into_str`/`into_vec` (no result copy).
-  `count_lines` uses `std.bytes.count_byte` for chunks and a scalar fast path
-  for short pieces; newline semantics remain `\n`-only.
-- **Text/byte semantics**: public offsets are UTF-8 byte offsets. Internal
-  slicing uses raw byte ranges (`push_str_range`), so intermediate edits can
-  produce invalid UTF-8 without losing bytes; use `text_bytes`/
-  `text_range_bytes` for byte-exact reads. `text`/`text_range` return `""` if
-  the selected visible bytes are not valid UTF-8.
-- **Snapshots**: `Doc.snapshot(mut d)` flushes pending tail, then returns an
-  immutable `{root, bytes, lines, version}` root index into the append-only
-  node arena plus the contiguous version marker. Old nodes/fragments are never
-  mutated or removed, so `text_at`, `text_at_bytes`, and `resolve_at` remain
-  valid across later edits. `resolve_at` works on the snapshot's visible
-  pieces; an anchor on a fragment with no visible piece at that snapshot
-  resolves to `0` (partial hidden gaps resolve to their visible boundary).
-- **Compaction**: `compact(pins)` drops inactive (undone) delete ops that are
-  owned by the local actor and not protected by live undo/redo stacks or
-  caller pins, rebuilds the target index in place, and invalidates placement
-  state. Remote-owned inactive deletes are retained because the owning actor
-  may still redo them; active deletes and fragments are retained.
+  group `EditId`s into transactions (single-edit transactions avoid an edits
+  vector); an undo record carries absolute per-edit counts ordered by total
+  last-writer-wins `(lamport, actor, op.seq)`. Only edits owned by `op.actor`
+  are accepted; invalid/rejected ops are never marked seen. Undo/redo/abort
+  visibility flips update only affected fragment subtrees and cache state.
+- **Transactions and incremental remote apply**: `apply_transaction`
+  validates the whole batch before mutating anything; duplicate ids are
+  idempotent skips. Remote inserts, deletes, undo records, local undo/redo and
+  abort apply incrementally: the flush tail is materialized, old affected
+  fragment subtree spans are captured, state/visibility is changed, and only
+  those subtree spans are re-emitted and spliced into the persistent rope.
+  Structural run splits and ambiguous hidden sibling spans fall back to a
+  full rebuild. Snapshot immutability is preserved because the rope arena is
+  append-only and old snapshot roots keep their own node indices.
+- **Visible rope B-tree and tail**: persistent append-only arena of
+  copy-on-write B-tree nodes (`LEAF_MAX=64`, `INT_MAX=32`, `LEAF_BYTES=64 KiB`,
+  `PIECE_CHUNK=8 KiB`; 16-byte `Piece`). Nodes cache visible bytes/newline
+  counts and height. Local non-append inserts/deletes use persistent
+  `split`/`concat`/`splice` path copying; deletes use a direct
+  `drop_prefix_tree` path that avoids constructing discarded middle subtrees.
+  Sequential `append_local` appends to a **typing tail** with coalesced pieces
+  and binary-searchable cumulative byte/line prefix arrays (`tail_end`,
+  `tail_line_end`). Tail is flushed by `snapshot`, middle edits/deletes,
+  remote/undo updates or rebuild; all read APIs include pending tail text.
+  `Doc.append_local_owned`/`insert_local_owned` consume their input string and
+  avoid an extra input copy compared with the borrowing variants.
+- **Anchor resolution index**: per-fragment cached visible subtree lengths
+  (`frag_sub`, with dirty propagation to ancestors) replace full-document
+  placement rebuilds. `resolve`/`resolve_many` find an anchor's frame by
+  walking the active parent chain and summing sibling subtree caches, then use
+  the cached hidden intervals and child offsets; walking a long typing run
+  does not rebuild O(F) arrays. Anchors at interior logical fragments of a run
+  collapse/expand with the same bias and child-boundary semantics as
+  split fragments. `resolve_exact` remains the iterative tree-walk oracle in
+  seeded tests.
+- **Queries**: `text_range*`, line/offset queries, `anchor_at`, `line_of_offset`
+  and `offset_of_line` descend cached B-tree totals; tail queries binary-search
+  the tail prefix arrays. `count_lines` counts `\n` only using a scalar short
+  path and `std.bytes.count_byte` for chunks.
+- **Text/byte semantics**: public offsets are UTF-8 byte offsets. Raw byte
+  ranges are copied via `[u8]` spans, so intermediate edits can create invalid
+  UTF-8 without losing bytes; `text_bytes`/`text_range_bytes` are exact and
+  `text`/`text_range` return `""` when selected bytes are not valid UTF-8.
+- **Snapshots and node GC**: snapshots use logical root slots with a generation
+  epoch and live flag. `Doc.snapshot` pins the frozen root in a slot;
+  `text_at*`/`resolve_at` resolve through the slot, so node-arena compaction
+  can update the live root without changing caller snapshot values.
+  `Doc.release_snapshot` releases a slot; a stale/released snapshot is safely
+  detected by epoch and returns `""`/`0` (never aliases reused storage).
+  `Doc.compact_nodes` performs iterative mark-copy GC from the current root
+  and all live snapshot roots, remapping live roots and dropping unreachable
+  path-copied nodes.
+- **Compaction**: `compact(pins)` drops inactive (undone) delete ops owned by
+  the local actor and not protected by live undo/redo stacks or pins; it
+  rebuilds the physical target index and keeps visibility unchanged.
+  Remote-owned inactive deletes are retained by default because the remote
+  owner may still redo. `compact_with_ack(pins, acked)` accepts an explicit
+  acknowledged retired-history frontier: inactive deletes at or below the
+  frontier may be dropped when not pinned, under the caller's contract that no
+  future UndoOp will reference those delete edits. Active deletes, fragments,
+  snapshots and pending targets are retained.
 
 ## API summary
 
@@ -108,22 +130,24 @@ the cross-language implementation study and optimization roadmap.
 
 Queries: `text`, `text_at`, `text_bytes`, `text_at_bytes`, `text_range`,
 `text_range_bytes`, `byte_len`, `line_count`, `line_of_offset`,
-`offset_of_line`, `snapshot`, `version_vector`, `stats` (includes
-`tail_pieces`), `fragment_count`, `node_count`, `delete_count`,
-`fragment_exists`.
+`offset_of_line`, `snapshot`, `snapshot_valid`, `version_vector`, `stats`
+(includes `runs`, `tail_pieces`, `hidden_intervals`), `fragment_count`,
+`run_count`, `node_count`, `delete_count`, `fragment_exists`.
 
 Anchors: `anchor_at(offset, bias_right)`, `resolve(anchor)` (takes a mutable
-`Doc` receiver to build/populate the placement cache), `resolve_many(anchors)`,
-`resolve_at(snapshot, anchor)`, `Anchor.root()`, `Anchor.at(...)`.
+`Doc` receiver), `resolve_many(anchors)`, `resolve_at(snapshot, anchor)`,
+`Anchor.root()`, `Anchor.at(...)`.
 
-Local edits: `append_local(text)`, `insert_local(offset, text)`,
+Local edits: `append_local(text)`, `append_local_owned(move text)`,
+`insert_local(offset, text)`, `insert_local_owned(offset, move text)`,
 `delete_local(start, end)`, `begin_transaction`, `in_transaction`,
 `commit_transaction`, `abort_transaction`, `undo`, `redo`, `take_outbox`.
 
 Remote/sync: `valid_op(op)`, `apply_insert`, `apply_delete`, `apply_undo`,
 `apply_remote`, `apply_remote_ops`, `apply_transaction`.
 
-Maintenance: `compact(pins)`.
+Maintenance: `release_snapshot(snap)`, `compact_nodes()`, `compact(pins)`,
+`compact_with_ack(pins, acked)`.
 
 Types: `FragmentId`, `EditId`, `TransactionId`, `Anchor`, `VersionVector`,
 `KnownSet`, `InsertOp`, `DeleteOp`, `DeleteTarget`, `UndoOp`, `UndoChange`,
@@ -133,57 +157,83 @@ Types: `FragmentId`, `EditId`, `TransactionId`, `Anchor`, `VersionVector`,
 
 ```
 nix develop -c blood check
-nix develop -c blood test          # 39 test declarations; seeded tests sweep 8 seeds by default
+nix develop -c blood test          # 51 test declarations; seeded tests sweep 8 seeds by default
 nix develop -c blood test --release
-nix develop -c blood test --seeds 0:20 -k seeded
+nix develop -c blood test --seeds 0:100 -k seeded
+nix develop -c blood test --release --asan
+nix develop -c blood test --release --ubsan
 nix develop -c blood build weft.main -o /tmp/weft-bench && /tmp/weft-bench
+nix develop -c blood profile weft.main --release --alloc
 ```
 
-Observed on Linux x86_64 (Blood 0.0.20 release build, representative run):
+Observed on Linux x86_64 (Blood 0.0.20, release build, representative runs):
 
 ```
 open_1m_lines_ms=0 withinBudget=true
-type_10000_chars_total_us=1413..1606 per_keystroke_ns=141..160
+type_10000_chars_total_us=539..679 per_keystroke_ns=53..67
+typing_runs=2 typing_tail_pieces=2 typing_allocs=10057 typing_buffer_copies=0
 materialize_12mb_ms=0
 fragments=10001 nodes=192
 flush_tail_ms=0
-random_edits_2000_us=3793..4075
-anchor_resolve_1000_us=5328..5694
+random_edits_2000_us=4011..4216
+anchor_resolve_1000_us=2600..2960
+final_nodes=54318 final_fragments=10997 final_runs=998
+paste_owned_64kb_us=13..14
+remote_batch_400_us=1090..1125
+undo_redo_500_us=312..317
+queries_1000_us=1075..1141
+snapshot_compact_200_us=170..189
+interleaved_edit_resolve_200_us=329..358
 checks_ok=true
 ```
 
-Compared with the original spike baseline (`~250 ns`/key, `10,001`
-fragments/`41,496` nodes, `~125K` allocations and `82K` buffer copies for the
-typing benchmark): typing now buffers into the tail, initial tree node count
-drops to `192`, allocations for the typing-only path drop to ~1K, and 2k
-random local edits plus 1k anchor resolutions complete in a few milliseconds.
-Random local edit final arena node count after the benchmark is ~63k because
-persistent path copies are intentionally retained for snapshots.
+Profile (`blood profile weft.main --release --alloc`, expanded benchmark):
+`~125K allocs`, `~91 MiB cumulative`, `~13K buffer copies`, wall ~15ms.
+Compared with the pre-change baseline (`~147-160 ns`/key, `10,001` logical
+fragments, `192` B-tree nodes after typing; pre-change profile on the original
+benchmark: `~147K allocs`, `~642 MiB` cumulative, `~49K` buffer copies;
+original spike baseline was `~250 ns`/key and `41,496` nodes), typing now
+coalesces into two physical runs/two tail pieces with `10,057` typing-loop
+allocs and zero buffer copies, and keeps 192 B-tree nodes. Random local edits
+are roughly flat at ~4.0-4.2 ms with ~54K retained arena nodes (intentionally
+retained until `compact_nodes`), while anchor resolution is ~2x faster than the
+prior placement-cache path. Note that the current profile uses the expanded
+benchmark (extra paste/remote/query/compaction workloads), so its `~125K allocs
+/ ~91 MiB / ~13K copies` are lower despite doing more work. Sanitizer runs
+(`--asan`, `--ubsan`) and 100 seeded cases per seeded test pass on Linux
+x86_64; macOS/arm64 hosts are not verified here.
 
 ## Known limits / next steps
 
-- Typing-run coalescing at fragment level is not implemented: each typed
-  character is still a `Fragment` record (10k fragments in the benchmark),
-  although visible pieces stay in the tail and do not path-copy the rope tree.
-  Run storage with stable per-edit bounds remains a P1 refactor.
-- Remote ops, undo/redo, abort, and remote delete/insert batches still rebuild
-  the visible rope from fragments in O(F + P) once per batch; only local
-  append/insert/delete are incremental. Undo/redo of a local tail could gain an
-  incremental visibility path later.
-- The placement cache is built lazily after invalidation, O(F) on the first
-  `resolve` after an edit; it is not incrementally maintained. A per-edit
-  resolve workload on very large fragment counts should track this.
-- The node arena never reclaims unreachable path-copied nodes; compaction drops
-  only safe local inactive deletes. Acked tombstone/fragment GC, arena
-  mark-copy GC, and explicit snapshot pins/epochs are not implemented yet.
-- No wire/snapshot serialization yet; the wire schema should be agreed with
-  Tyxt `PROTOCOL.org`/`ROPE.org`.
-- No mmap-backed file leaves or lazy loading (`from_text` owns the initial
-  text fragment); cross-buffer transaction grouping is host-level.
-- The tail is a flat piece list; queries touching arbitrary tail offsets scan
-  tail pieces linearly (end-of-document cursor paths are O(1)).
-- Ordering remains the parent-anchor + Lamport RGA-like order; Fugue/FugueMax
-  non-interleaving would be a protocol-versioned change.
-- Single-threaded replica handle; correctness coverage is deterministic plus
-  seeded randomized/oracle tests, with no integrated fuzz/property harness or
-  external Loro/yrs/Zed oracle runs.
+- **Placement index**: anchor resolution walks the active parent chain and
+  sibling lists with cached subtree totals. It avoids O(F) placement rebuilds
+  and is fast for typing runs and shallow trees, but high-fanout deep trees are
+  not O(log) order-statistic segment lookups; a stable order-label/segment
+  index remains a future optimization if profiling demands it.
+- **Coalescing storage**: the active run's text buffer is appended
+  monotonically and per-edit cumulative bounds are retained; branching on an
+  interior logical child splits the run into prefix/singleton/suffix records.
+  Old records/ranges stay readable for snapshots, but run extension does not
+  copy a new immutable record per keystroke. Full origin-chain metadata
+  compression and per-edit range compression in undo/transactions are not
+  implemented.
+- **B-tree underflow**: split/concat/splice maintain cached summaries, child
+  height and delete path-copying, but lazy underflow rebalancing (borrow/merge)
+  is still not implemented; underfull leaves may remain after deletes. Layout
+  constants are unchanged from the tuned 64/32/64 KiB/8 KiB set.
+- **Compaction/GC**: `compact_nodes` reclaims unreachable B-tree nodes and
+  remaps live snapshot root slots. Delete compaction handles inactive
+  tombstones (with explicit acknowledged retired-history frontier for remote
+  ones). Automated fragment/text/undo-history GC, shallow checkpoints, and
+  owning snapshot payloads independent of the arena are not implemented; a
+  released snapshot is invalid by design.
+- **Deferred protocol/platform work**: no wire/snapshot serialization yet
+  (must be agreed with Tyxt `PROTOCOL.org`/`ROPE.org`, including actor tables
+  and idempotence/fuzz tests); no mmap/file-backed leaves or reload epochs; no
+  Fugue/FugueMax ordering change (requires a protocol-versioned decision);
+  no cross-thread shared arena snapshots or background readers.
+- **Validation harness**: deterministic unit/seeded randomized/oracle tests,
+  hidden-cache oracle, allocation/layout budget gates and the expanded
+  `bench_*` workloads cover the implementation; there is no external Loro/yrs/
+  Zed differential runner or long-running randomized fuzz campaign beyond
+  `--seeds`. `blood profile --lines` is unavailable without `perf` on this host.

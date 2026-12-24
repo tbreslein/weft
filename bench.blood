@@ -10,6 +10,155 @@ priv fn bench_lines(n: u64) -> str {
     std.bytes.Bytes.into_str(move b) ?? ""
 }
 
+pub fn bench_paste_owned(nbytes: u64) -> u64 {
+    let b = std.bytes.Bytes.with_capacity(nbytes)
+    let chunk = "0123456789abcdef"
+    while b.len() < nbytes {
+        let rem = nbytes - b.len()
+        if rem >= 16u64 {
+            b.push_str(chunk)
+        } else {
+            b.push_str_range(chunk, 0u64, rem)
+        }
+    }
+    let text = std.bytes.Bytes.into_str(move b) ?? ""
+    let d = Doc.new(1u32)
+    let op = d.append_local_owned(move text)
+    let ok = op.text.len() == nbytes && d.byte_len() == nbytes
+    let ops = d.take_outbox()
+    if ops.len() != 1u64 { 0u64 } else if ok { nbytes } else { 0u64 }
+}
+
+pub fn bench_remote_batch(n: u64) -> u64 {
+    let base = "alpha\nbeta\ngamma\n"
+    let owner = Doc.new_from_text(1u32, base)
+    let i = 0u64
+    let st = 987654321u64
+    while i < n {
+        let st2 = st.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let pos = (st2 >> 16u64) % (owner.byte_len() + 1u64)
+        if i % 5u64 < 3u64 {
+            let _ = owner.insert_local(pos, "xy")
+        } else {
+            let len = owner.byte_len()
+            if len > 4u64 {
+                let a = pos % (len - 2u64)
+                let _ = owner.delete_local(a, a + 2u64)
+            } else {
+                let _ = owner.append_local("z")
+            }
+        }
+        st = st2
+        i += 1u64
+    }
+    let ops = owner.take_outbox()
+    let replica = Doc.new_from_text(2u32, base)
+    let ok = replica.apply_transaction(ops)
+    if ok && replica.text() == owner.text() && replica.line_count() == owner.line_count() {
+        replica.byte_len()
+    } else {
+        0u64
+    }
+}
+
+pub fn bench_undo_redo(n: u64) -> u64 {
+    let d = Doc.new_from_text(1u32, "base")
+    let i = 0u64
+    while i < 200u64 {
+        let _ = d.append_local("a")
+        i += 1u64
+    }
+    let expected = d.byte_len()
+    i = 0u64
+    let ok = true
+    let cur = expected
+    while i < n {
+        if !d.undo() { return 0u64 }
+        cur -= 1u64
+        if d.byte_len() != cur { return 0u64 }
+        if !d.redo() { return 0u64 }
+        cur += 1u64
+        if d.byte_len() != cur { return 0u64 }
+        i += 1u64
+    }
+    if ok && d.byte_len() == expected { expected } else { 0u64 }
+}
+
+pub fn bench_queries(n: u64) -> u64 {
+    let d = Doc.new_from_text(1u32, "seed\nline\n")
+    let text = bench_lines(2000u64)
+    let _ = d.append_local_owned(move text)
+    let total = d.byte_len()
+    let lc = d.line_count()
+    let st = 222222222u64
+    let i = 0u64
+    let sum = 0u64
+    while i < n {
+        let st2 = st.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let pos = (st2 >> 16u64) % (total + 1u64)
+        let end = umin(pos + 17u64, total)
+        let r = d.text_range(pos, end)
+        let lo = d.line_of_offset(pos)
+        let off = d.offset_of_line(lo % lc)
+        let a = d.anchor_at(pos, true)
+        let res = d.resolve(a)
+        sum += r.len() + off + res
+        i += 1u64
+        st = st2
+    }
+    sum
+}
+
+pub fn bench_snapshot_compaction(n: u64) -> u64 {
+    let d = Doc.new_from_text(1u32, "base\nline\n")
+    let snap = d.snapshot()
+    let st = 333333333u64
+    let i = 0u64
+    while i < n {
+        let st2 = st.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let pos = (st2 >> 16u64) % (d.byte_len() + 1u64)
+        if (st2 >> 8u64) % 2u64 == 0u64 {
+            let _ = d.insert_local(pos, "xy")
+        } else if d.byte_len() > 4u64 {
+            let a = pos % (d.byte_len() - 2u64)
+            let _ = d.delete_local(a, a + 2u64)
+        }
+        if i % 25u64 == 0u64 {
+            let _ = d.compact_nodes()
+        }
+        st = st2
+        i += 1u64
+    }
+    let dropped = d.compact_nodes()
+    let base_ok = d.text_at(snap) == "base\nline\n"
+    if base_ok && d.snapshot_valid(snap) {
+        d.byte_len() + dropped
+    } else {
+        0u64
+    }
+}
+
+pub fn bench_interleaved_edit_resolve(n: u64) -> u64 {
+    let d = Doc.new_from_text(1u32, "seed\n")
+    let st = 444444444u64
+    let i = 0u64
+    let sum = 0u64
+    while i < n {
+        let st2 = st.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let pos = (st2 >> 16u64) % (d.byte_len() + 1u64)
+        let _ = d.insert_local(pos, "q")
+        let a = d.anchor_at(pos, false)
+        let res = d.resolve(a)
+        sum += res
+        if d.byte_len() > 64u64 {
+            let _ = d.delete_local(0u64, 1u64)
+        }
+        st = st2
+        i += 1u64
+    }
+    sum
+}
+
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Stdio } {
     let text = bench_lines(1000000u64)
     let t0 = std.time.Timer.start()
@@ -17,6 +166,8 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Stdio } {
     let open_ns = t0.elapsed_ns()
     let ok1 = d.line_count() == 1000001u64 && d.byte_len() == 12000000u64
 
+    let a0 = std.perf.heap_allocs()
+    let c0 = std.perf.buffer_copies()
     let t1 = std.time.Timer.start()
     let n = 10000u64
     let i = 0u64
@@ -25,6 +176,8 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Stdio } {
         i += 1u64
     }
     let type_ns = t1.elapsed_ns()
+    let type_allocs = std.perf.heap_allocs() - a0
+    let type_copies = std.perf.buffer_copies() - c0
     let ok2 = d.byte_len() == 12000000u64 + n
 
     let t2 = std.time.Timer.start()
@@ -80,6 +233,25 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Stdio } {
     let resolve_ns = t5.elapsed_ns()
     let final_stats = d.stats()
 
+    let t6 = std.time.Timer.start()
+    let paste_sum = bench_paste_owned(65536u64)
+    let paste_ns = t6.elapsed_ns()
+    let t7 = std.time.Timer.start()
+    let remote_sum = bench_remote_batch(400u64)
+    let remote_ns = t7.elapsed_ns()
+    let t8 = std.time.Timer.start()
+    let undo_sum = bench_undo_redo(500u64)
+    let undo_ns = t8.elapsed_ns()
+    let t9 = std.time.Timer.start()
+    let query_sum = bench_queries(1000u64)
+    let query_ns = t9.elapsed_ns()
+    let t10 = std.time.Timer.start()
+    let snap_sum = bench_snapshot_compaction(200u64)
+    let snap_ns = t10.elapsed_ns()
+    let t11 = std.time.Timer.start()
+    let inter_sum = bench_interleaved_edit_resolve(200u64)
+    let inter_ns = t11.elapsed_ns()
+
     let out = std.bytes.Bytes.new()
     out.push_str("open_1m_lines_ms=")
     out.push_u64(open_ns / 1000000u64)
@@ -101,13 +273,43 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Stdio } {
     out.push_u64(edits_ns / 1000u64)
     out.push_str("\nanchor_resolve_1000_us=")
     out.push_u64(resolve_ns / 1000u64)
+    out.push_str("\ntyping_runs=")
+    out.push_u64(stats.runs)
+    out.push_str(" typing_tail_pieces=")
+    out.push_u64(stats.tail_pieces)
+    out.push_str(" typing_allocs=")
+    out.push_u64(type_allocs)
+    out.push_str(" typing_buffer_copies=")
+    out.push_u64(type_copies)
     out.push_str("\nfinal_nodes=")
     out.push_u64(final_stats.nodes)
     out.push_str(" final_fragments=")
     out.push_u64(final_stats.fragments)
+    out.push_str(" final_runs=")
+    out.push_u64(final_stats.runs)
+    out.push_str("\npaste_owned_64kb_us=")
+    out.push_u64(paste_ns / 1000u64)
+    out.push_str("\nremote_batch_400_us=")
+    out.push_u64(remote_ns / 1000u64)
+    out.push_str("\nundo_redo_500_us=")
+    out.push_u64(undo_ns / 1000u64)
+    out.push_str("\nqueries_1000_us=")
+    out.push_u64(query_ns / 1000u64)
+    out.push_str("\nsnapshot_compact_200_us=")
+    out.push_u64(snap_ns / 1000u64)
+    out.push_str("\ninterleaved_edit_resolve_200_us=")
+    out.push_u64(inter_ns / 1000u64)
     out.push_str("\nchecks_ok=")
-    out.push_str(if ok1 && ok2 && ok3 && ok4 && ok5 { "true" } else { "false" })
+    let all_ok = ok1 && ok2 && ok3 && ok4 && ok5 && paste_sum > 0u64
+        && remote_sum > 0u64 && undo_sum > 0u64 && query_sum > 0u64
+        && snap_sum > 0u64 && inter_sum > 0u64
+    out.push_str(if all_ok { "true" } else { "false" })
     out.push_byte(10u8)
     try { std.sys.Stdio.write_out(out.view_of())? } catch { std.sys.IoError { .. } => () }
-    if ok1 && ok2 && ok3 && ok4 && ok5 { 0u8 } else { 1u8 }
+    if ok1 && ok2 && ok3 && ok4 && ok5 && paste_sum > 0u64 && remote_sum > 0u64
+        && undo_sum > 0u64 && query_sum > 0u64 && snap_sum > 0u64 && inter_sum > 0u64 {
+        0u8
+    } else {
+        1u8
+    }
 }

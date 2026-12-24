@@ -734,6 +734,27 @@ priv fn tree_ok(d: Doc) -> bool {
     if ps != d.tail_bytes || ls != d.tail_lines {
         return false
     }
+    if d.tail_end.len() != d.tail.len() || d.tail_line_end.len() != d.tail.len() {
+        return false
+    }
+    let pe = 0u64
+    let le = 0u64
+    let ti2 = 0u64
+    while ti2 < d.tail.len() {
+        let p = d.tail[ti2]
+        pe += p.len()
+        le += p.lines.to_u64()
+        if d.tail_end[ti2] != pe || d.tail_line_end[ti2] != le {
+            return false
+        }
+        ti2 += 1u64
+    }
+    if d.frag_hidden.len() != d.frags.len()
+        || d.frag_dirty.len() != d.frags.len()
+        || d.frag_sub.len() != d.frags.len()
+        || d.frag_sub_dirty.len() != d.frags.len() {
+        return false
+    }
     ok
 }
 
@@ -919,7 +940,8 @@ test "tail pending then undo redo and remote apply stay exact" {
     let d = Doc.new_from_text(1u32, "base")
     let _ = d.append_local("X")
     let _ = d.append_local("Y")
-    assert d.stats().tail_pieces == 2u64
+    assert d.stats().tail_pieces >= 1u64
+    assert d.run_count() == 2u64
     assert d.undo()
     assert d.text() == "baseX"
     assert d.stats().tail_pieces == 0u64
@@ -1195,4 +1217,438 @@ test "known set ranges merge and preserve gap coverage" {
     assert from_vv.has(2u32, 5u64)
     assert from_vv.has(2u32, 1u64)
     assert from_vv.prefix(2u32) == 5u64
+}
+
+
+test "coalesced typing preserves public ids undo and bounds" {
+    let d = Doc.new_from_text(1u32, "base")
+    let i = 0u64
+    while i < 200u64 {
+        let _ = d.append_local("x")
+        i += 1u64
+    }
+    assert d.text().len() == 204u64
+    assert d.fragment_count() == 201u64
+    assert d.run_count() == 2u64
+    assert d.stats().tail_pieces <= 2u64
+    i = 1u64
+    while i <= 200u64 {
+        assert d.fragment_exists(FragmentId { actor: 1u32, seq: i })
+        i += 1u64
+    }
+    let snap = d.snapshot()
+    assert d.node_count() <= 24u64
+    assert d.text_at(snap).len() == 204u64
+    // Anchors on interior logical fragments resolve identically to exact oracle.
+    let ids = [1u64, 50u64, 100u64, 200u64]
+    for seq in ids {
+        let fid = FragmentId { actor: 1u32, seq }
+        let a = Anchor { frag: .Some(fid), offset: 1u32, bias_right: false }
+        let b = Anchor { frag: .Some(fid), offset: 1u32, bias_right: true }
+        assert d.resolve(a) == resolve_exact(d, a)
+        assert d.resolve(b) == resolve_exact(d, b)
+        assert d.resolve_at(snap, a) == resolve_exact(d, a)
+    }
+    assert d.undo()
+    assert d.text().len() == 203u64
+    assert d.fragment_count() == 201u64
+    assert !d.fragment_exists(FragmentId { actor: 1u32, seq: 999u64 })
+    assert d.undo()
+    assert d.text().len() == 202u64
+    assert d.redo()
+    assert d.text().len() == 203u64
+    assert d.text_at(snap).len() == 204u64
+    assert tree_ok(d)
+    assert_matches_rebuild(d)
+}
+
+test "coalesced run splits on child delete and undo boundaries" {
+    let d = Doc.new_from_text(1u32, "ab")
+    let _ = d.append_local("X")
+    let _ = d.append_local("Y")
+    let _ = d.append_local("Z")
+    assert d.text() == "abXYZ"
+    assert d.run_count() == 2u64
+    let pre_anchor = Anchor {
+        frag: .Some(FragmentId { actor: 1u32, seq: 2u64 }),
+        offset: 0u32,
+        bias_right: false,
+    }
+    let pre_pos = d.resolve(pre_anchor)
+    assert pre_pos == 3u64
+    let snap = d.snapshot()
+    let _ = d.insert_local(3u64, "Q")
+    assert d.text() == "abXQYZ"
+    assert d.run_count() > 2u64
+    assert tree_ok(d)
+    assert_matches_rebuild(d)
+    let post = Anchor {
+        frag: .Some(FragmentId { actor: 1u32, seq: 2u64 }),
+        offset: 0u32,
+        bias_right: false,
+    }
+    assert d.resolve(post) == resolve_exact(d, post)
+    assert d.resolve(post) > pre_pos
+    assert d.text_at(snap) == "abXYZ"
+    assert d.resolve_at(snap, post) == pre_pos
+    assert d.undo()
+    assert d.text() == "abXYZ"
+    assert d.redo()
+    assert d.text() == "abXQYZ"
+    let _ = d.delete_local(3u64, 5u64)
+    assert d.text() == "abXZ"
+    assert d.fragment_exists(FragmentId { actor: 1u32, seq: 2u64 })
+    assert tree_ok(d)
+    assert_matches_rebuild(d)
+    assert d.undo()
+    assert d.text() == "abXQYZ"
+    assert tree_ok(d)
+    assert_matches_rebuild(d)
+}
+
+test "coalesced remote out of order delete and duplicate delivery" {
+    let owner = Doc.new_from_text(1u32, "ab")
+    let _ = owner.append_local("X")
+    let _ = owner.append_local("Y")
+    let _ = owner.append_local("Z")
+    let _ = owner.delete_local(3u64, 4u64)
+    assert owner.text() == "abXZ"
+    let ops = owner.take_outbox()
+    let rev: Vec<Op> = []
+    let i = ops.len()
+    while i > 0u64 {
+        rev.push(ops[i - 1u64].clone())
+        i -= 1u64
+    }
+    let replica = Doc.new_from_text(2u32, "ab")
+    for op in rev {
+        let _ = replica.apply_remote(op.clone())
+        let _ = replica.apply_remote(op)
+    }
+    assert replica.text() == "abXZ"
+    assert replica.text() == owner.text()
+    assert replica.fragment_count() == owner.fragment_count()
+    assert replica.line_count() == owner.line_count()
+    assert tree_ok(replica)
+    assert_matches_rebuild(replica)
+}
+
+test "snapshot root slots epoch checks and mark copy node gc" {
+    let d = Doc.new_from_text(1u32, "one\n")
+    let s1 = d.snapshot()
+    let a1 = d.anchor_at(2u64, true)
+    let i = 0u64
+    while i < 120u64 {
+        let pos = (i * 13u64) % (d.byte_len() + 1u64)
+        let _ = d.insert_local(pos, "xy")
+        let _ = d.delete_local(0u64, umin(1u64, d.byte_len()))
+        i += 1u64
+    }
+    let s2 = d.snapshot()
+    let current_len = d.byte_len()
+    let before_nodes = d.node_count()
+    assert d.snapshot_valid(s1)
+    assert d.snapshot_valid(s2)
+    assert d.text_at(s1) == "one\n"
+    let dropped = d.compact_nodes()
+    assert dropped > 0u64
+    assert d.node_count() < before_nodes
+    assert d.text_at(s1) == "one\n"
+    assert d.text_at_bytes(s1).len() == 4u64
+    assert d.resolve_at(s1, a1) == 2u64
+    assert d.snapshot_valid(s2)
+    assert d.byte_len() == current_len
+    assert d.text_at(s2).len() == current_len
+    assert d.release_snapshot(s1)
+    assert !d.release_snapshot(s1)
+    assert !d.snapshot_valid(s1)
+    assert d.text_at(s1) == ""
+    assert d.text_at_bytes(s1).len() == 0u64
+    assert d.resolve_at(s1, a1) == 0u64
+    let s3 = d.snapshot()
+    // s3 may reuse s1's slot but with a fresh epoch; s1 must not alias it.
+    assert d.text_at(s1) == ""
+    assert d.text_at(s3).len() == d.byte_len()
+    assert d.text_at(s2).len() == current_len
+    let _ = d.compact_nodes()
+    assert d.text_at(s2).len() == current_len
+    assert d.text_at(s3).len() == d.byte_len()
+    assert tree_ok(d)
+}
+
+test "compaction retains remote inactive delete across redo and ack drops acked" {
+    let owner = Doc.new_from_text(1u32, "abcdef")
+    let _ = owner.delete_local(2u64, 4u64)
+    let del_ops = owner.take_outbox()
+    let observer = Doc.new_from_text(2u32, "abcdef")
+    apply_all(mut observer, del_ops)
+    assert observer.text() == "abef"
+    assert owner.undo()
+    let undo_ops = owner.take_outbox()
+    apply_all(mut observer, undo_ops)
+    assert observer.text() == "abcdef"
+    assert observer.compact([]) == 0u64
+    assert observer.delete_count() == 1u64
+    assert owner.redo()
+    let redo_ops = owner.take_outbox()
+    apply_all(mut observer, redo_ops)
+    assert owner.text() == "abef"
+    assert observer.text() == "abef"
+    assert tree_ok(observer)
+
+    let owner2 = Doc.new_from_text(1u32, "abcdef")
+    let delop = owner2.delete_local(2u64, 4u64)
+    let del2 = owner2.take_outbox()
+    let obs2 = Doc.new_from_text(3u32, "abcdef")
+    apply_all(mut obs2, del2)
+    let snap = obs2.snapshot()
+    assert obs2.text() == "abef"
+    assert owner2.undo()
+    let undo2 = owner2.take_outbox()
+    apply_all(mut obs2, undo2)
+    assert obs2.text() == "abcdef"
+    let ack = VersionVector.new()
+    ack.set(1u32, 1u64)
+    assert obs2.compact_with_ack([delop.id], ack) == 0u64
+    assert obs2.delete_count() == 1u64
+    assert obs2.compact_with_ack([], ack) == 1u64
+    assert obs2.delete_count() == 0u64
+    assert obs2.text() == "abcdef"
+    assert obs2.text_at(snap) == "abef"
+}
+
+test "owned paste APIs preserve bytes and outbox ops" {
+    let d = Doc.new_from_text(1u32, "start")
+    let a = d.append_local_owned("ABCDEF")
+    assert a.text == "ABCDEF"
+    assert d.text() == "startABCDEF"
+    let b = d.insert_local_owned(2u64, "ZZ")
+    assert b.text == "ZZ"
+    assert d.text() == "stZZartABCDEF"
+    let ops = d.take_outbox()
+    assert ops.len() == 2u64
+    assert d.fragment_exists(a.id)
+    assert d.fragment_exists(b.id)
+    assert tree_ok(d)
+    assert_matches_rebuild(d)
+}
+
+test "invalid utf8 splits across coalesced runs and deletes stay byte exact" {
+    let d = Doc.new_from_text(1u32, "z")
+    let _ = d.append_local("é")
+    assert d.text() == "zé"
+    let _ = d.insert_local(2u64, "x")
+    let bytes = d.text_bytes()
+    assert bytes.len() == 4u64
+    assert bytes[0u64] == 122u8
+    assert bytes[1u64] == 195u8
+    assert bytes[2u64] == 120u8
+    assert bytes[3u64] == 169u8
+    assert d.text() == ""
+    assert d.text_range_bytes(1u64, 3u64).len() == 2u64
+    let _ = d.delete_local(2u64, 3u64)
+    assert d.text() == "zé"
+    assert d.undo()
+    assert d.text_bytes().len() == 4u64
+    assert d.text() == ""
+    assert d.undo()
+    assert d.text() == "zé"
+    assert tree_ok(d)
+}
+
+test "splice boundary whole document delete reinsert snapshots" {
+    let d = Doc.new_from_text(1u32, "abcdef")
+    let _ = d.insert_local(0u64, "H")
+    let _ = d.insert_local(d.byte_len(), "T")
+    assert d.text() == "HabcdefT"
+    let snap = d.snapshot()
+    let _ = d.delete_local(0u64, d.byte_len())
+    assert d.text() == ""
+    assert d.byte_len() == 0u64
+    assert d.line_count() == 1u64
+    assert tree_ok(d)
+    assert_matches_rebuild(d)
+    assert d.text_at(snap) == "HabcdefT"
+    let _ = d.insert_local(0u64, "new\n")
+    assert d.text() == "new\n"
+    assert d.line_count() == 2u64
+    assert d.undo()
+    assert d.text() == ""
+    assert d.undo()
+    assert d.text() == "HabcdefT"
+    assert tree_ok(d)
+    assert_matches_rebuild(d)
+}
+
+test "seeded coalesced multi-replica edits undo and snapshots converge" (seed: u64) {
+    let base = "alpha\nbeta\ngamma\n"
+    let a = Doc.new_from_text(1u32, base)
+    let b = Doc.new_from_text(2u32, base)
+    let st = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+    let step = 0u64
+    let snap_a = a.snapshot()
+    let all: Vec<Op> = []
+    while step < 50u64 {
+        let st2 = st.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let which = (st2 >> 8u64) % 2u64
+        let choice = (st2 >> 16u64) % 12u64
+        if which == 0u64 {
+            do_random_edit(mut a, st2, choice)
+            let ops = a.take_outbox()
+            for op in ops {
+                all.push(op.clone())
+                if (step % 3u64) == 0u64 {
+                    let _ = b.apply_remote(op)
+                }
+            }
+        } else {
+            do_random_edit(mut b, st2, choice)
+            let ops = b.take_outbox()
+            for op in ops {
+                all.push(op.clone())
+                if (step % 4u64) == 0u64 {
+                    let _ = a.apply_remote(op)
+                }
+            }
+        }
+        if step % 13u64 == 0u64 {
+            let l = all.len()
+            let i = if l > 6u64 { l - 6u64 } else { 0u64 }
+            while i < l {
+                let op = all[i]
+                let _ = a.apply_remote(op.clone())
+                let _ = b.apply_remote(op)
+                i += 1u64
+            }
+        }
+        assert tree_ok(a)
+        assert tree_ok(b)
+        step += 1u64
+        st = st2
+    }
+    let n = all.len()
+    let i = n
+    while i > 0u64 {
+        let op = all[i - 1u64].clone()
+        let _ = a.apply_remote(op.clone())
+        let _ = b.apply_remote(op.clone())
+        if (i % 4u64) == 0u64 {
+            let _ = a.apply_remote(op)
+        }
+        i -= 1u64
+    }
+    let r = Doc.new_from_text(3u32, base)
+    let j = n
+    while j > 0u64 {
+        let op = all[j - 1u64].clone()
+        let _ = r.apply_remote(op.clone())
+        if (j % 5u64) == 0u64 {
+            let _ = r.apply_remote(op)
+        }
+        j -= 1u64
+    }
+    assert hidden_cache_ok(a)
+    assert hidden_cache_ok(b)
+    assert a.text() == b.text()
+    assert b.text() == r.text()
+    assert a.line_count() == r.line_count()
+    assert a.byte_len() == r.byte_len()
+    assert a.text_at(snap_a) == base
+    assert tree_ok(a)
+    assert tree_ok(b)
+    assert tree_ok(r)
+    assert_matches_rebuild(a)
+    let ri = 0u64
+    while ri < a.run_ranges.len() {
+        let rr = a.run_ranges[ri]
+        let seq = rr.seq_start + (rr.seq_len.to_u64() / 2u64)
+        let fid = FragmentId { actor: rr.actor, seq }
+        let an = Anchor { frag: .Some(fid), offset: 0u32, bias_right: true }
+        assert a.resolve(an) == resolve_exact(a, an)
+        ri += 1u64
+    }
+}
+
+priv fn hidden_cache_ok(d: Doc) -> bool {
+    let ri = 0u64
+    while ri < d.run_ranges.len() {
+        let fi = d.run_ranges[ri].frag
+        let fresh = compute_fragment_hidden(d, fi)
+        let cached = d.frag_hidden[fi.to_u64()]
+        if fresh.len() != cached.len() {
+            return false
+        }
+        let k = 0u64
+        while k < fresh.len() {
+            if fresh[k] != cached[k] {
+                return false
+            }
+            k += 1u64
+        }
+        ri += 1u64
+    }
+    true
+}
+
+test "layout allocation and hidden cache gates" {
+    assert std.mem.size_of<Piece>() == 16u64
+    assert std.mem.size_of<FragmentId>() == 16u64
+    let d = Doc.new_from_text(1u32, "seed")
+    let before_nodes = d.node_count()
+    let a0 = std.perf.heap_allocs()
+    let c0 = std.perf.buffer_copies()
+    let i = 0u64
+    while i < 500u64 {
+        let _ = d.append_local("q")
+        i += 1u64
+    }
+    let da = std.perf.heap_allocs() - a0
+    let dc = std.perf.buffer_copies() - c0
+    assert da < 5000u64
+    assert dc < 5000u64
+    assert d.run_count() == 2u64
+    assert d.fragment_count() == 501u64
+    assert d.stats().tail_pieces <= 2u64
+    assert d.stats().hidden_intervals == 0u64
+    assert d.node_count() == before_nodes
+    let snap = d.snapshot()
+    assert d.node_count() <= 24u64
+    assert d.text_at(snap).len() == 504u64
+    assert hidden_cache_ok(d)
+    let _ = d.delete_local(2u64, 10u64)
+    assert hidden_cache_ok(d)
+    assert d.undo()
+    assert hidden_cache_ok(d)
+    assert d.redo()
+    assert hidden_cache_ok(d)
+    assert tree_ok(d)
+}
+
+test "coalesced long session stays run and node bounded" {
+    let d = Doc.new_from_text(1u32, "s")
+    let i = 0u64
+    while i < 2000u64 {
+        let _ = d.append_local("a")
+        i += 1u64
+    }
+    assert d.fragment_count() == 2001u64
+    assert d.run_count() == 2u64
+    assert d.stats().tail_pieces <= 2u64
+    let snap = d.snapshot()
+    assert d.node_count() <= 24u64
+    assert d.text_at(snap).len() == 2001u64
+    i = 0u64
+    while i < 100u64 {
+        assert d.undo()
+        i += 1u64
+    }
+    assert d.byte_len() == 1901u64
+    i = 0u64
+    while i < 100u64 {
+        assert d.redo()
+        i += 1u64
+    }
+    assert d.byte_len() == 2001u64
+    assert tree_ok(d)
+    assert hidden_cache_ok(d)
 }
