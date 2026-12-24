@@ -1906,3 +1906,552 @@ test "multiple pending delete targets on one missing fragment" {
     assert tree_ok(d)
     assert_matches_rebuild(d)
 }
+
+priv fn occupancy_ok(d: Doc) -> bool {
+    let stack: Vec<(u32, bool)> = []
+    stack.push((d.root, true))
+    while stack.len() > 0u64 {
+        let item = match stack.try_pop() {
+            .Some(x) => x,
+            .None => break,
+        }
+        let idx = item.0
+        let is_root = item.1
+        let node = d.nodes[idx.to_u64()]
+        if node.leaf {
+            if !is_root && node.items.len() < 16u64 && node.bytes < 16384u64 {
+                return false
+            }
+        } else {
+            if !is_root && node.kids.len() < 16u64 {
+                return false
+            }
+            let i = 0u64
+            while i < node.kids.len() {
+                stack.push((node.kids[i], false))
+                i += 1u64
+            }
+        }
+    }
+    true
+}
+
+test "btree underflow rebalancing merges underfull children" {
+    let d = Doc.new_from_text(1u32, lines_text(200000u64))
+    let snap = d.snapshot()
+    assert d.byte_len() == 2400000u64
+    assert tree_ok(d)
+    // Trigger root-level rebalance of the underfilled last internal group.
+    let _ = d.delete_local(d.byte_len() - 1u64, d.byte_len())
+    assert tree_ok(d)
+    assert occupancy_ok(d)
+    // Leave one small piece in each 64 KiB block, from the end backwards.
+    let blocks = 2400000u64 / 65536u64
+    let bi = blocks
+    while bi > 0u64 {
+        bi -= 1u64
+        let start = bi * 65536u64
+        let end = start + 57344u64
+        if end <= d.byte_len() && start < d.byte_len() {
+            let _ = d.delete_local(start, umin(end, d.byte_len()))
+            assert tree_ok(d)
+            assert occupancy_ok(d)
+            assert_matches_rebuild(d)
+        }
+    }
+    assert d.byte_len() > 0u64
+    assert d.text_at(snap).len() == 2400000u64
+    assert tree_ok(d)
+    assert occupancy_ok(d)
+}
+
+test "compact fragments releases stale split run text only after release" {
+    let d = Doc.new_from_text(1u32, "base")
+    let i = 0u64
+    while i < 50u64 {
+        let _ = d.append_local("x")
+        i += 1u64
+    }
+    let snap_run = d.snapshot()
+    let _ = d.insert_local(10u64, "Q")
+    let snap_split = d.snapshot()
+    let before_text = d.text()
+    let before_len = before_text.len()
+    let total0 = 0u64
+    let fi = 0u64
+    while fi < d.frags.len() {
+        total0 += d.frags[fi].text.len()
+        fi += 1u64
+    }
+    assert total0 >= 54u64
+    // snap_run still references the old run pieces.
+    assert d.compact_fragments() == 0u64
+    assert d.text_at(snap_run).len() == 54u64
+    assert d.release_snapshot(snap_run)
+    let cleared = d.compact_fragments()
+    assert cleared >= 1u64
+    let total1 = 0u64
+    fi = 0u64
+    while fi < d.frags.len() {
+        total1 += d.frags[fi].text.len()
+        fi += 1u64
+    }
+    assert total1 < total0
+    assert d.text().len() == before_len
+    assert d.text_at(snap_split).len() == before_len
+    let anchor = Anchor {
+        frag: .Some(FragmentId { actor: 1u32, seq: 25u64 }),
+        offset: 0u32,
+        bias_right: false,
+    }
+    assert d.resolve(anchor) == resolve_exact(d, anchor)
+    assert d.undo()
+    assert tree_ok(d)
+    assert_matches_rebuild(d)
+    let _ = d.compact_nodes()
+    assert d.text_at(snap_split).len() == before_len
+}
+
+test "compact history retires acknowledged transactions and keeps pins" {
+    let d = Doc.new_from_text(1u32, "base")
+    let _ = d.append_local("A")
+    let _ = d.append_local("B")
+    let _ = d.append_local("C")
+    assert d.text() == "baseABC"
+    let ack = VersionVector.new()
+    ack.set(1u32, 1u64)
+    let removed = d.compact_history([EditId { actor: 1u32, seq: 1u64 }], ack.clone())
+    assert removed == 0u64
+    assert d.undo()
+    assert d.text() == "baseAB"
+    let removed2 = d.compact_history([], ack.clone())
+    assert removed2 >= 1u64
+    assert d.text() == "baseAB"
+    assert d.undo()
+    assert d.text() == "baseA"
+    assert !d.undo()
+    assert d.text() == "baseA"
+    let d2 = Doc.new_from_text(1u32, "z")
+    let _ = d2.append_local("1")
+    let _ = d2.append_local("2")
+    let _ = d2.insert_local(0u64, "q")
+    let snap = d2.snapshot()
+    let ack2 = VersionVector.new()
+    ack2.set(1u32, 3u64)
+    let report = d2.compact_all([], ack2)
+    assert report.history >= 0u64
+    assert report.fragments >= 0u64
+    assert d2.text_at(snap).len() == snap.byte_len()
+    assert tree_ok(d2)
+    assert_matches_rebuild(d2)
+}
+
+test "wire op and actor table round trip plus malformed decode" {
+    let ins = InsertOp {
+        id: FragmentId { actor: 2u32, seq: 7u64 },
+        edit: EditId { actor: 2u32, seq: 7u64 },
+        actor: 2u32,
+        seq: 7u64,
+        parent: Anchor {
+            frag: .Some(FragmentId { actor: 1u32, seq: 3u64 }),
+            offset: 5u32,
+            bias_right: true,
+        },
+        text: "hello\né",
+        lamport: 42u64,
+    }
+    let b1 = encode_op(Op.Insert { op: ins.clone() })
+    let d1 = match decode_op(b1.clone()) { .Some(op) => op, .None => Op.Insert { op: ins.clone() } }
+    assert valid_op(d1)
+    assert encode_op(d1) == b1
+    let observed = KnownSet.new()
+    assert observed.insert(2u32, 7u64)
+    assert observed.insert(2u32, 9u64)
+    let version = VersionVector.new()
+    version.set(2u32, 7u64)
+    let del = DeleteOp {
+        id: EditId { actor: 3u32, seq: 2u64 },
+        actor: 3u32,
+        seq: 2u64,
+        lamport: 50u64,
+        version,
+        observed,
+        targets: [
+            DeleteTarget {
+                frag: FragmentId { actor: 2u32, seq: 7u64 },
+                start: 0u32,
+                end: 4u32,
+            },
+            DeleteTarget {
+                frag: FragmentId { actor: 2u32, seq: 7u64 },
+                start: 5u32,
+                end: 8u32,
+            },
+        ],
+    }
+    let b2 = encode_op(Op.Delete { op: del.clone() })
+    let d2 = match decode_op(b2.clone()) { .Some(op) => op, .None => Op.Delete { op: del.clone() } }
+    assert encode_op(d2) == b2
+    let undo = UndoOp {
+        id: EditId { actor: 2u32, seq: 8u64 },
+        actor: 2u32,
+        seq: 8u64,
+        lamport: 60u64,
+        changes: [
+            UndoChange { edit: EditId { actor: 2u32, seq: 7u64 }, count: 1u64 },
+            UndoChange { edit: EditId { actor: 2u32, seq: 9u64 }, count: 2u64 },
+        ],
+    }
+    let b3 = encode_op(Op.Undo { op: undo.clone() })
+    let d3 = match decode_op(b3.clone()) { .Some(op) => op, .None => Op.Undo { op: undo.clone() } }
+    assert encode_op(d3) == b3
+    let all = encode_ops([Op.Insert { op: ins.clone() }, Op.Delete { op: del.clone() }, Op.Undo { op: undo.clone() }])
+    let da = match decode_ops(all.clone()) { .Some(ops) => ops, .None => [] }
+    assert da.len() == 3u64
+    assert encode_ops(da) == all
+    // Every truncation must reject cleanly.
+    let cut = 0u64
+    while cut < b1.len() {
+        let part: Vec<u8> = []
+        let i = 0u64
+        while i < cut {
+            part.push(b1[i])
+            i += 1u64
+        }
+        assert decode_op(part) is .None
+        cut += 1u64
+    }
+    // Trailing garbage and bad magic/version reject.
+    let extra = b1.clone()
+    extra.push(0u8)
+    assert decode_op(extra) is .None
+    let bad = b1.clone()
+    bad.items.set(0u64, 0u8)
+    assert decode_op(bad) is .None
+    let badver = b1.clone()
+    // Magic is 4 bytes; version varint follows.
+    badver.items.set(4u64, 2u8)
+    assert decode_op(badver) is .None
+    // Deterministic byte-mutation fuzz: decode either rejects or yields a valid op.
+    let st = 12345u64
+    let step = 0u64
+    let fb = b2.clone()
+    while step < 80u64 {
+        let st2 = st.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let pos = (st2 >> 16u64) % fb.len()
+        let b = fb[pos]
+        fb.items.set(pos, b ^ ((st2 >> 8u64).to_u8() | 1u8))
+        match decode_op(fb.clone()) {
+            .Some(op) => assert valid_op(op),
+            .None => ()
+        }
+        fb.items.set(pos, b)
+        step += 1u64
+    }
+    let t = ActorTable.new()
+    assert t.set(2u32, "bob")
+    assert t.set(1u32, "alice")
+    assert t.set(1u32, "alice")
+    assert !t.set(3u32, "alice")
+    assert t.len() == 2u64
+    let tb = encode_actor_table(t)
+    let td = match decode_actor_table(tb.clone()) { .Some(x) => x, .None => ActorTable.new() }
+    assert td.len() == 2u64
+    assert td.name(1u32) is .Some("alice")
+    assert td.name(2u32) is .Some("bob")
+    let mut_tb = tb.clone()
+    let tc = 0u64
+    while tc < tb.len() {
+        let part: Vec<u8> = []
+        let i = 0u64
+        while i < tc {
+            part.push(tb[i])
+            i += 1u64
+        }
+        assert decode_actor_table(part) is .None
+        tc += 1u64
+    }
+}
+
+test "snapshot state wire round trip preserves editing state" {
+    let d = Doc.new_from_text(1u32, "base\nline\n")
+    assert d.set_actor_name(1u32, "alice")
+    assert d.set_actor_name(2u32, "bob")
+    let _ = d.append_local("XYZ")
+    let _ = d.insert_local(3u64, "Q")
+    let del = d.delete_local(2u64, 4u64)
+    assert d.undo()
+    let _ = d.redo()
+    let other = Doc.new_from_text(2u32, "base\nline\n")
+    let _ = other.insert_local(5u64, "!")
+    let ops = other.take_outbox()
+    d.apply_transaction(ops.clone())
+    let snap = d.snapshot()
+    let a = Anchor {
+        frag: .Some(FragmentId { actor: 1u32, seq: 1u64 }),
+        offset: 2u32,
+        bias_right: true,
+    }
+    let bytes = encode_snapshot_state(d)
+    assert bytes.len() > 0u64
+    let d2 = match decode_snapshot_state(bytes.clone()) { .Some(x) => x, .None => Doc.new(0u32) }
+    assert d2.text_bytes() == d.text_bytes()
+    assert d2.text() == d.text()
+    assert d2.byte_len() == d.byte_len()
+    assert d2.line_count() == d.line_count()
+    assert d2.version_vector().entries() == d.version_vector().entries()
+    assert d2.fragment_count() == d.fragment_count()
+    assert d2.run_count() == d.run_count()
+    assert d2.delete_count() == d.delete_count()
+    assert d2.actor_name(1u32) is .Some("alice")
+    assert d2.actor_name(2u32) is .Some("bob")
+    assert d2.resolve(a) == d.resolve(a)
+    assert d2.resolve(a) == resolve_exact(d2, a)
+    let snap2 = d2.snapshot()
+    assert d2.text_at(snap2) == d.text_at(snap)
+    assert d2.text_at(snap2) == d.text_at(snap)
+    assert tree_ok(d2)
+    assert hidden_cache_ok(d2)
+    // Further ops apply identically to the original and decoded document.
+    let other2 = Doc.new_from_text(3u32, "base\nline\n")
+    let _ = other2.insert_local(4u64, "Z")
+    let more = other2.take_outbox()
+    assert d.apply_transaction(more.clone())
+    assert d2.apply_transaction(more)
+    assert d2.text_bytes() == d.text_bytes()
+    assert d2.line_count() == d.line_count()
+    // Truncated snapshots are rejected.
+    let tc = 0u64
+    let step = if bytes.len() > 48u64 { bytes.len() / 24u64 } else { 1u64 }
+    while tc < bytes.len() {
+        let part: Vec<u8> = []
+        let i = 0u64
+        while i < tc {
+            part.push(bytes[i])
+            i += 1u64
+        }
+        assert decode_snapshot_state(part) is .None
+        tc += step
+    }
+    let bad = bytes.clone()
+    bad.items.set(0u64, 0u8)
+    assert decode_snapshot_state(bad) is .None
+}
+
+test "fugue local edits search delete undo snapshots" {
+    let d = Doc.from_text_with_order(1u32, "b", .FugueV1)
+    assert d.order_mode() == .FugueV1
+    let _ = d.fugue_insert_local(0u64, "aa")
+    assert d.text() == "aab"
+    let _ = d.append_local("c")
+    assert d.text() == "aabc"
+    let _ = d.insert_local(1u64, "X")
+    assert d.text() == "aXabc"
+    let snap = d.snapshot()
+    assert d.text_at(snap) == "aXabc"
+    let _ = d.delete_local(1u64, 3u64)
+    assert d.text() == "abc"
+    assert d.text_at(snap) == "aXabc"
+    assert d.undo()
+    assert d.text() == "aXabc"
+    assert d.redo()
+    assert d.text() == "abc"
+    assert tree_ok(d)
+    assert hidden_cache_ok(d)
+    let i = 0u64
+    while i <= d.byte_len() {
+        let l = d.anchor_at(i, false)
+        let r = d.anchor_at(i, true)
+        assert d.resolve(l) == i
+        assert d.resolve(r) == i
+        i += 1u64
+    }
+}
+
+test "fugue concurrent backward prepends keep blocks contiguous and converge" {
+    let a = Doc.from_text_with_order(1u32, "b", .FugueV1)
+    let b = Doc.from_text_with_order(2u32, "b", .FugueV1)
+    let _ = a.fugue_insert_local(0u64, "aa")
+    let _ = b.fugue_insert_local(0u64, "bb")
+    let oa = a.take_outbox()
+    let ob = b.take_outbox()
+    apply_all(mut a, ob.clone())
+    apply_all(mut b, oa)
+    assert a.text() == b.text()
+    let t = a.text()
+    assert t == "aabbb" || t == "bbaab"
+    assert !t.contains("aba") && !t.contains("bab")
+    assert tree_ok(a)
+    assert tree_ok(b)
+}
+
+test "fugue out of order origins pending duplicates and hidden origin" {
+    let owner = Doc.from_text_with_order(1u32, "b", .FugueV1)
+    let _ = owner.fugue_insert_local(0u64, "A")
+    let _ = owner.fugue_insert_local(2u64, "C")
+    let _ = owner.delete_local(1u64, 2u64)
+    let ops = owner.take_outbox()
+    assert owner.text() == "AC"
+    let replica = Doc.from_text_with_order(2u32, "b", .FugueV1)
+    let rev: Vec<Op> = []
+    let i = ops.len()
+    while i > 0u64 {
+        rev.push(ops[i - 1u64].clone())
+        i -= 1u64
+    }
+    for op in rev {
+        let _ = replica.apply_remote(op.clone())
+        let _ = replica.apply_remote(op)
+    }
+    assert replica.text() == owner.text()
+    assert replica.text_bytes() == owner.text_bytes()
+    assert tree_ok(replica)
+    assert hidden_cache_ok(replica)
+    let _ = replica.undo()
+    assert replica.text() == owner.text()
+    assert tree_ok(replica)
+}
+
+test "fugue max converges on concurrent edits and snapshots" {
+    let a = Doc.from_text_with_order(1u32, "base", .FugueMaxV1)
+    let b = Doc.from_text_with_order(2u32, "base", .FugueMaxV1)
+    let _ = a.fugue_insert_local(0u64, "AA")
+    let _ = a.fugue_insert_local(4u64, "11")
+    let _ = b.fugue_insert_local(2u64, "XY")
+    let oa = a.take_outbox()
+    let ob = b.take_outbox()
+    apply_all(mut a, ob);
+    apply_all(mut b, oa);
+    assert a.text() == b.text()
+    assert a.line_count() == b.line_count()
+    assert tree_ok(a)
+    assert tree_ok(b)
+    let snap = a.snapshot();
+    let _ = a.fugue_insert_local(0u64, "z");
+    assert a.text_at(snap) == b.text()
+    assert a.text_at(snap).len() == snap.byte_len()
+    let i = 0u64
+    while i <= a.byte_len() {
+        let an = a.anchor_at(i, true)
+        assert a.resolve(an) == i
+        i += 1u64
+    }
+}
+
+test "fugue hidden origin edits and wire snapshot round trip" {
+    let owner = Doc.from_text_with_order(1u32, "abc", .FugueV1)
+    let _ = owner.delete_local(1u64, 2u64)
+    assert owner.text() == "ac"
+    let _ = owner.fugue_insert_local(1u64, "X")
+    assert owner.text() == "aXc"
+    let snap = owner.snapshot()
+    let ops = owner.take_outbox()
+    // Round-trip the Fugue wire op and snapshot state.
+    let wb = encode_ops(ops.clone())
+    let decoded_ops = match decode_ops(wb.clone()) { .Some(x) => x, .None => [] }
+    assert decoded_ops.len() == ops.len()
+    assert encode_ops(decoded_ops.clone()) == wb
+    let sb = encode_snapshot_state(owner)
+    let loaded = match decode_snapshot_state(sb.clone()) { .Some(x) => x, .None => Doc.new_with_order(0u32, .RgaV1) }
+    assert loaded.order_mode() == .FugueV1
+    assert loaded.text() == owner.text()
+    assert loaded.text_bytes() == owner.text_bytes()
+    assert loaded.line_count() == owner.line_count()
+    let pending_snap = loaded.snapshot()
+    assert loaded.text_at(pending_snap) == "aXc"
+    // Deliver delete + insert to a replica in reverse order (origins may be hidden).
+    let replica = Doc.from_text_with_order(2u32, "abc", .FugueV1)
+    let i = decoded_ops.len()
+    while i > 0u64 {
+        i -= 1u64
+        let _ = replica.apply_remote(decoded_ops[i].clone());
+        let _ = replica.apply_remote(decoded_ops[i].clone());
+    }
+    assert replica.text() == "aXc"
+    assert replica.text_bytes() == owner.text_bytes()
+    assert tree_ok(replica)
+    assert hidden_cache_ok(replica)
+    assert tree_ok(loaded)
+    assert hidden_cache_ok(loaded)
+    assert loaded.undo()
+    assert loaded.text() == "ac"
+    assert loaded.undo()
+    assert loaded.text() == "abc"
+    assert loaded.redo()
+    assert loaded.text() == "ac"
+    assert loaded.redo()
+    assert loaded.text() == "aXc"
+    assert tree_ok(loaded)
+    assert owner.text_at(snap) == "aXc"
+}
+
+test "fugue forward appends keep concurrent blocks contiguous" {
+    let a = Doc.from_text_with_order(1u32, "a", .FugueV1)
+    let b = Doc.from_text_with_order(2u32, "a", .FugueV1)
+    let _ = a.append_local("bb")
+    let _ = b.append_local("cc")
+    let oa = a.take_outbox()
+    let ob = b.take_outbox()
+    apply_all(mut a, ob);
+    apply_all(mut b, oa);
+    assert a.text() == b.text()
+    let t = a.text()
+    assert t == "abbcc" || t == "accbb"
+    assert tree_ok(a)
+    assert tree_ok(b)
+}
+
+test "seeded fugue multi-replica edits converge" (seed: u64) {
+    let base = "alpha\nbeta\n"
+    let a = Doc.from_text_with_order(1u32, base.clone(), .FugueV1)
+    let b = Doc.from_text_with_order(2u32, base.clone(), .FugueV1)
+    let st = seed.wrapping_mul(6364136223846793005u64).wrapping_add(17u64)
+    let all: Vec<Op> = []
+    let snap_a = a.snapshot()
+    let step = 0u64
+    while step < 24u64 {
+        let st2 = st.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let choice = (st2 >> 16u64) % 10u64
+        if (st2 >> 8u64) % 2u64 == 0u64 {
+            do_random_edit(mut a, st2, choice)
+            let ops = a.take_outbox()
+            for op in ops {
+                all.push(op.clone())
+                if step % 4u64 == 0u64 {
+                    let _ = b.apply_remote(op)
+                }
+            }
+        } else {
+            do_random_edit(mut b, st2, choice)
+            let ops = b.take_outbox()
+            for op in ops {
+                all.push(op.clone())
+                if step % 5u64 == 0u64 {
+                    let _ = a.apply_remote(op)
+                }
+            }
+        }
+        assert tree_ok(a)
+        assert tree_ok(b)
+        step += 1u64
+        st = st2
+    }
+    let i = all.len()
+    while i > 0u64 {
+        i -= 1u64
+        let _ = a.apply_remote(all[i].clone())
+        let _ = b.apply_remote(all[i].clone())
+        if i % 3u64 == 0u64 {
+            let _ = a.apply_remote(all[i].clone())
+        }
+    }
+    assert a.text() == b.text()
+    assert a.text_bytes() == b.text_bytes()
+    assert a.line_count() == b.line_count()
+    assert a.byte_len() == b.byte_len()
+    assert a.text_at(snap_a) == base
+    assert tree_ok(a)
+    assert tree_ok(b)
+    assert hidden_cache_ok(a)
+    assert hidden_cache_ok(b)
+}

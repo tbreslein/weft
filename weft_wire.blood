@@ -1,0 +1,1127 @@
+namespace weft
+
+// Versioned binary wire/snapshot codec. This is a provisional schema: every
+// top-level payload carries a magic + version byte; malformed inputs return
+// None and never mutate a document.
+
+pub const WIRE_VERSION: u64 = 1u64
+
+priv struct WReader {
+    data: Vec<u8>,
+    at: u64,
+}
+
+priv fn wput_varint(mut v: Vec<u8>, x0: u64) {
+    let x = x0
+    loop {
+        let low = (x & 127u64).to_u8()
+        x >>= 7u64
+        if x == 0u64 {
+            v.push_byte(low)
+            return
+        }
+        v.push_byte(low | 128u8)
+    }
+}
+
+priv fn wput_u32(mut v: Vec<u8>, x: u32) {
+    wput_varint(mut v, x.to_u64())
+}
+
+priv fn wput_u64(mut v: Vec<u8>, x: u64) {
+    wput_varint(mut v, x)
+}
+
+priv fn wput_bool(mut v: Vec<u8>, b: bool) {
+    if b { v.push_byte(1u8) } else { v.push_byte(0u8) }
+}
+
+priv fn wput_str(mut v: Vec<u8>, s: str) {
+    wput_u64(mut v, s.len())
+    v.push_str(s)
+}
+
+priv fn wread_u8(mut r: WReader) -> Option<u8> {
+    if r.at >= r.data.len() {
+        return .None
+    }
+    let b = r.data[r.at]
+    r.at += 1u64
+    .Some(b)
+}
+
+priv fn wread_varint(mut r: WReader) -> Option<u64> {
+    let out = 0u64
+    let shift = 0u64
+    let i = 0u64
+    while i < 10u64 {
+        let b = match wread_u8(mut r) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        let low = (b & 127u8).to_u64()
+        if shift == 63u64 && low > 1u64 {
+            return .None
+        }
+        out |= (low << shift)
+        if (b & 128u8) == 0u8 {
+            return .Some(out)
+        }
+        shift += 7u64
+        i += 1u64
+    }
+    .None
+}
+
+priv fn wread_u32(mut r: WReader) -> Option<u32> {
+    let x = match wread_varint(mut r) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if x > 4294967295u64 {
+        return .None
+    }
+    .Some(x.to_u32())
+}
+
+priv fn wread_u64(mut r: WReader) -> Option<u64> {
+    wread_varint(mut r)
+}
+
+priv fn wread_bool(mut r: WReader) -> Option<bool> {
+    match wread_u8(mut r) {
+        .Some(0u8) => .Some(false),
+        .Some(1u8) => .Some(true),
+        _ => .None
+    }
+}
+
+priv fn wread_count(mut r: WReader, min_item_bytes: u64) -> Option<u64> {
+    let n = match wread_u64(mut r) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let rem = r.data.len() - r.at
+    let min = if min_item_bytes == 0u64 { 1u64 } else { min_item_bytes }
+    if n > rem / min {
+        return .None
+    }
+    .Some(n)
+}
+
+priv fn wread_str(mut r: WReader) -> Option<str> {
+    let len = match wread_u64(mut r) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let rem = r.data.len() - r.at
+    if len > rem {
+        return .None
+    }
+    let start = r.at
+    let end = start + len
+    let all: [u8] = r.data.view_of()
+    if !std.bytes.is_valid_utf8(all[start..end]) {
+        return .None
+    }
+    let out = std.bytes.to_str(all[start..end]) ?? ""
+    r.at = end
+    .Some(out)
+}
+
+priv fn wread_bytes(mut r: WReader) -> Option<std.bytes.Bytes> {
+    let len = match wread_u64(mut r) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let rem = r.data.len() - r.at
+    if len > rem {
+        return .None
+    }
+    let start = r.at
+    let end = start + len
+    let out = std.bytes.Bytes.with_capacity(len)
+    if len > 0u64 {
+        let all: [u8] = r.data.view_of()
+        out.push_bytes(all[start..end])
+    }
+    r.at = end
+    .Some(out)
+}
+
+priv fn wread_magic(mut r: WReader, a: u8, b: u8, c: u8, d: u8) -> bool {
+    match wread_u8(mut r) {
+        .Some(x) if x == a => (),
+        _ => return false
+    }
+    match wread_u8(mut r) {
+        .Some(x) if x == b => (),
+        _ => return false
+    }
+    match wread_u8(mut r) {
+        .Some(x) if x == c => (),
+        _ => return false
+    }
+    match wread_u8(mut r) {
+        .Some(x) if x == d => (),
+        _ => return false
+    }
+    let ver = match wread_u64(mut r) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    ver == WIRE_VERSION
+}
+
+priv fn wput_magic(mut v: Vec<u8>, a: u8, b: u8, c: u8, d: u8) {
+    v.push_byte(a)
+    v.push_byte(b)
+    v.push_byte(c)
+    v.push_byte(d)
+    wput_u64(mut v, WIRE_VERSION)
+}
+
+priv fn wput_frag_id(mut v: Vec<u8>, id: FragmentId) {
+    wput_u32(mut v, id.actor)
+    wput_u64(mut v, id.seq)
+}
+
+priv fn wread_frag_id(mut r: WReader) -> Option<FragmentId> {
+    let actor = match wread_u32(mut r) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let seq = match wread_u64(mut r) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    .Some(FragmentId { actor, seq })
+}
+
+priv fn wput_edit_id(mut v: Vec<u8>, id: EditId) {
+    wput_u32(mut v, id.actor)
+    wput_u64(mut v, id.seq)
+}
+
+priv fn wread_edit_id(mut r: WReader) -> Option<EditId> {
+    let actor = match wread_u32(mut r) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let seq = match wread_u64(mut r) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    .Some(EditId { actor, seq })
+}
+
+priv fn wput_origin(mut v: Vec<u8>, o: FugueOrigin) {
+    match o {
+        .Start => v.push_byte(0u8),
+        .End => v.push_byte(1u8),
+        .Element { frag, byte } => {
+            v.push_byte(2u8)
+            wput_frag_id(mut v, frag)
+            wput_u32(mut v, byte)
+        }
+    }
+}
+
+priv fn wread_origin(mut r: WReader) -> Option<FugueOrigin> {
+    let tag = match wread_u8(mut r) { .Some(x) => x, .None => return .None }
+    if tag == 0u8 {
+        return .Some(.Start)
+    }
+    if tag == 1u8 {
+        return .Some(.End)
+    }
+    if tag == 2u8 {
+        let frag = match wread_frag_id(mut r) { .Some(x) => x, .None => return .None }
+        let byte = match wread_u32(mut r) { .Some(x) => x, .None => return .None }
+        return .Some(.Element { frag, byte })
+    }
+    .None
+}
+
+priv fn wput_side(mut v: Vec<u8>, s: FugueSide) {
+    if s == .Left { v.push_byte(0u8) } else { v.push_byte(1u8) }
+}
+
+priv fn wread_side(mut r: WReader) -> Option<FugueSide> {
+    match wread_u8(mut r) {
+        .Some(0u8) => .Some(.Left),
+        .Some(1u8) => .Some(.Right),
+        _ => .None
+    }
+}
+
+priv fn wput_anchor(mut v: Vec<u8>, a: Anchor) {
+    match a.frag {
+        .Some(id) => {
+            v.push_byte(1u8)
+            wput_frag_id(mut v, id)
+        }
+        .None => v.push_byte(0u8)
+    }
+    wput_u32(mut v, a.offset)
+    wput_bool(mut v, a.bias_right)
+}
+
+priv fn wread_anchor(mut r: WReader) -> Option<Anchor> {
+    let tag = match wread_u8(mut r) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let frag: Option<FragmentId> = if tag == 0u8 {
+        .None
+    } else if tag == 1u8 {
+        match wread_frag_id(mut r) {
+            .Some(x) => .Some(x),
+            .None => return .None,
+        }
+    } else {
+        return .None
+    }
+    let offset = match wread_u32(mut r) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let bias = match wread_bool(mut r) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    .Some(Anchor { frag, offset, bias_right: bias })
+}
+
+priv fn wput_version_vector(mut v: Vec<u8>, vv: VersionVector) {
+    let es = vv.entries()
+    wput_u64(mut v, es.len())
+    for kv in es {
+        wput_u32(mut v, kv.0)
+        wput_u64(mut v, kv.1)
+    }
+}
+
+priv fn wread_version_vector(mut r: WReader) -> Option<VersionVector> {
+    let n = match wread_count(mut r, 2u64) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let entries: Vec<(u32, u64)> = Vec.with_capacity(n)
+    let prev_actor = 0u32
+    let i = 0u64
+    while i < n {
+        let actor = match wread_u32(mut r) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        let seq = match wread_u64(mut r) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        if i > 0u64 && actor <= prev_actor {
+            return .None
+        }
+        entries.push((actor, seq))
+        prev_actor = actor
+        i += 1u64
+    }
+    .Some(VersionVector.from_entries(entries))
+}
+
+priv fn wput_known_set(mut v: Vec<u8>, k: KnownSet) {
+    wput_u64(mut v, k.entries.len())
+    for rr in k.entries {
+        wput_u32(mut v, rr.actor)
+        wput_u64(mut v, rr.lo)
+        wput_u64(mut v, rr.hi)
+    }
+}
+
+priv fn wread_known_set(mut r: WReader) -> Option<KnownSet> {
+    let n = match wread_count(mut r, 3u64) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let k = KnownSet.new()
+    let prev_actor = 0u32
+    let prev_hi = 0u64
+    let i = 0u64
+    while i < n {
+        let actor = match wread_u32(mut r) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        let lo = match wread_u64(mut r) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        let hi = match wread_u64(mut r) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        if lo == 0u64 || hi < lo {
+            return .None
+        }
+        if i > 0u64 {
+            if actor < prev_actor {
+                return .None
+            }
+            if actor == prev_actor {
+                if lo <= prev_hi || lo - prev_hi <= 1u64 {
+                    return .None
+                }
+            }
+        }
+        k.entries.push(KnownRange { actor, lo, hi })
+        prev_actor = actor
+        prev_hi = hi
+        i += 1u64
+    }
+    .Some(k)
+}
+
+pub fn encode_op(op: Op) -> Vec<u8> {
+    let v: Vec<u8> = []
+    wput_magic(mut v, 87u8, 69u8, 70u8, 79u8)
+    wput_op_inner(mut v, op)
+    v
+}
+
+priv fn wput_op_inner(mut v: Vec<u8>, op: Op) {
+    match op {
+        .Insert { op: ins } => {
+            v.push_byte(1u8)
+            wput_frag_id(mut v, ins.id)
+            wput_edit_id(mut v, ins.edit)
+            wput_u32(mut v, ins.actor)
+            wput_u64(mut v, ins.seq)
+            wput_anchor(mut v, ins.parent)
+            wput_str(mut v, ins.text)
+            wput_u64(mut v, ins.lamport)
+        }
+        .Delete { op: del } => {
+            v.push_byte(2u8)
+            wput_edit_id(mut v, del.id)
+            wput_u32(mut v, del.actor)
+            wput_u64(mut v, del.seq)
+            wput_u64(mut v, del.lamport)
+            wput_version_vector(mut v, del.version)
+            wput_known_set(mut v, del.observed)
+            wput_u64(mut v, del.targets.len())
+            for t in del.targets {
+                wput_frag_id(mut v, t.frag)
+                wput_u32(mut v, t.start)
+                wput_u32(mut v, t.end)
+            }
+        }
+        .FugueInsert { op: fop } => {
+            v.push_byte(4u8)
+            wput_frag_id(mut v, fop.insert.id)
+            wput_edit_id(mut v, fop.insert.edit)
+            wput_u32(mut v, fop.insert.actor)
+            wput_u64(mut v, fop.insert.seq)
+            wput_anchor(mut v, fop.insert.parent)
+            wput_str(mut v, fop.insert.text)
+            wput_u64(mut v, fop.insert.lamport)
+            wput_origin(mut v, fop.left)
+            wput_origin(mut v, fop.right)
+            wput_side(mut v, fop.side)
+        }
+        .Undo { op: und } => {
+            v.push_byte(3u8)
+            wput_edit_id(mut v, und.id)
+            wput_u32(mut v, und.actor)
+            wput_u64(mut v, und.seq)
+            wput_u64(mut v, und.lamport)
+            wput_u64(mut v, und.changes.len())
+            for ch in und.changes {
+                wput_edit_id(mut v, ch.edit)
+                wput_u64(mut v, ch.count)
+            }
+        }
+    }
+}
+
+priv fn wread_op_inner(mut r: WReader) -> Option<Op> {
+    let tag = match wread_u8(mut r) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let op = if tag == 1u8 {
+        let id = match wread_frag_id(mut r) { .Some(x) => x, .None => return .None }
+        let edit = match wread_edit_id(mut r) { .Some(x) => x, .None => return .None }
+        let actor = match wread_u32(mut r) { .Some(x) => x, .None => return .None }
+        let seq = match wread_u64(mut r) { .Some(x) => x, .None => return .None }
+        let parent = match wread_anchor(mut r) { .Some(x) => x, .None => return .None }
+        let text = match wread_str(mut r) { .Some(x) => x, .None => return .None }
+        let lamport = match wread_u64(mut r) { .Some(x) => x, .None => return .None }
+        Op.Insert { op: InsertOp { id, edit, actor, seq, parent, text, lamport } }
+    } else if tag == 2u8 {
+        let id = match wread_edit_id(mut r) { .Some(x) => x, .None => return .None }
+        let actor = match wread_u32(mut r) { .Some(x) => x, .None => return .None }
+        let seq = match wread_u64(mut r) { .Some(x) => x, .None => return .None }
+        let lamport = match wread_u64(mut r) { .Some(x) => x, .None => return .None }
+        let version = match wread_version_vector(mut r) { .Some(x) => x, .None => return .None }
+        let observed = match wread_known_set(mut r) { .Some(x) => x, .None => return .None }
+        let n = match wread_count(mut r, 3u64) { .Some(x) => x, .None => return .None }
+        let targets: Vec<DeleteTarget> = Vec.with_capacity(n)
+        let i = 0u64
+        while i < n {
+            let frag = match wread_frag_id(mut r) { .Some(x) => x, .None => return .None }
+            let start = match wread_u32(mut r) { .Some(x) => x, .None => return .None }
+            let end = match wread_u32(mut r) { .Some(x) => x, .None => return .None }
+            targets.push(DeleteTarget { frag, start, end })
+            i += 1u64
+        }
+        Op.Delete { op: DeleteOp { id, actor, seq, lamport, version, observed, targets } }
+    } else if tag == 4u8 {
+        let id = match wread_frag_id(mut r) { .Some(x) => x, .None => return .None }
+        let edit = match wread_edit_id(mut r) { .Some(x) => x, .None => return .None }
+        let actor = match wread_u32(mut r) { .Some(x) => x, .None => return .None }
+        let seq = match wread_u64(mut r) { .Some(x) => x, .None => return .None }
+        let parent = match wread_anchor(mut r) { .Some(x) => x, .None => return .None }
+        let text = match wread_str(mut r) { .Some(x) => x, .None => return .None }
+        let lamport = match wread_u64(mut r) { .Some(x) => x, .None => return .None }
+        let left = match wread_origin(mut r) { .Some(x) => x, .None => return .None }
+        let right = match wread_origin(mut r) { .Some(x) => x, .None => return .None }
+        let side = match wread_side(mut r) { .Some(x) => x, .None => return .None }
+        Op.FugueInsert { op: FugueInsertOp {
+            insert: InsertOp { id, edit, actor, seq, parent, text, lamport },
+            left, right, side,
+        } }
+    } else if tag == 3u8 {
+        let id = match wread_edit_id(mut r) { .Some(x) => x, .None => return .None }
+        let actor = match wread_u32(mut r) { .Some(x) => x, .None => return .None }
+        let seq = match wread_u64(mut r) { .Some(x) => x, .None => return .None }
+        let lamport = match wread_u64(mut r) { .Some(x) => x, .None => return .None }
+        let n = match wread_count(mut r, 2u64) { .Some(x) => x, .None => return .None }
+        let changes: Vec<UndoChange> = Vec.with_capacity(n)
+        let i = 0u64
+        while i < n {
+            let edit = match wread_edit_id(mut r) { .Some(x) => x, .None => return .None }
+            let count = match wread_u64(mut r) { .Some(x) => x, .None => return .None }
+            changes.push(UndoChange { edit, count })
+            i += 1u64
+        }
+        Op.Undo { op: UndoOp { id, actor, seq, lamport, changes } }
+    } else {
+        return .None
+    }
+    if !valid_op(op) {
+        return .None
+    }
+    .Some(op)
+}
+
+pub fn decode_op(bytes: Vec<u8>) -> Option<Op> {
+    let r = WReader { data: bytes.clone(), at: 0u64 }
+    if !wread_magic(mut r, 87u8, 69u8, 70u8, 79u8) {
+        return .None
+    }
+    let op = match wread_op_inner(mut r) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    if r.at != r.data.len() {
+        return .None
+    }
+    .Some(op)
+}
+
+pub fn encode_ops(ops: Vec<Op>) -> Vec<u8> {
+    let v: Vec<u8> = []
+    wput_magic(mut v, 87u8, 69u8, 70u8, 66u8)
+    wput_u64(mut v, ops.len())
+    for op in ops {
+        wput_op_inner(mut v, op)
+    }
+    v
+}
+
+pub fn decode_ops(bytes: Vec<u8>) -> Option<Vec<Op>> {
+    let r = WReader { data: bytes.clone(), at: 0u64 }
+    if !wread_magic(mut r, 87u8, 69u8, 70u8, 66u8) {
+        return .None
+    }
+    let n = match wread_count(mut r, 1u64) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let out: Vec<Op> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        match wread_op_inner(mut r) {
+            .Some(op) => out.push(op),
+            .None => return .None,
+        }
+        i += 1u64
+    }
+    if r.at != r.data.len() {
+        return .None
+    }
+    .Some(out)
+}
+
+pub struct ActorTable {
+    entries: Vec<(u32, str)>,
+}
+
+pub fn ActorTable.new() -> ActorTable {
+    ActorTable { entries: [] }
+}
+
+pub fn ActorTable.len(t: ActorTable) -> u64 {
+    t.entries.len()
+}
+
+pub fn ActorTable.set(mut t: ActorTable, actor: u32, name: str) -> bool {
+    if name.len() == 0u64 {
+        return false
+    }
+    let i = 0u64
+    while i < t.entries.len() {
+        let e = t.entries[i]
+        if e.0 == actor {
+            t.entries.items.set(i, (actor, name.clone()))
+            return true
+        }
+        if e.1.eq(name) {
+            return false
+        }
+        i += 1u64
+    }
+    let i2 = 0u64
+    while i2 < t.entries.len() {
+        let e = t.entries[i2]
+        if e.0 > actor {
+            break
+        }
+        i2 += 1u64
+    }
+    t.entries.push((actor, name.clone()))
+    let j = t.entries.len() - 1u64
+    while j > i2 {
+        t.entries.items.set(j, t.entries[j - 1u64].clone())
+        j -= 1u64
+    }
+    t.entries.items.set(i2, (actor, name.clone()))
+    true
+}
+
+pub fn ActorTable.name(t: ActorTable, actor: u32) -> Option<str> {
+    let i = 0u64
+    while i < t.entries.len() {
+        let e = t.entries[i]
+        if e.0 == actor {
+            return .Some(e.1.clone())
+        }
+        if e.0 > actor {
+            break
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn ActorTable.entries(t: ActorTable) -> Vec<(u32, str)> {
+    t.entries.clone()
+}
+
+pub fn encode_actor_table(t: ActorTable) -> Vec<u8> {
+    let v: Vec<u8> = []
+    wput_magic(mut v, 87u8, 69u8, 70u8, 65u8)
+    wput_u64(mut v, t.entries.len())
+    for e in t.entries {
+        wput_u32(mut v, e.0)
+        wput_str(mut v, e.1)
+    }
+    v
+}
+
+pub fn decode_actor_table(bytes: Vec<u8>) -> Option<ActorTable> {
+    let r = WReader { data: bytes.clone(), at: 0u64 }
+    if !wread_magic(mut r, 87u8, 69u8, 70u8, 65u8) {
+        return .None
+    }
+    let n = match wread_count(mut r, 2u64) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let t = ActorTable.new()
+    let prev = 0u32
+    let i = 0u64
+    while i < n {
+        let actor = match wread_u32(mut r) { .Some(x) => x, .None => return .None }
+        let name = match wread_str(mut r) { .Some(x) => x, .None => return .None }
+        if name.len() == 0u64 {
+            return .None
+        }
+        if i > 0u64 && actor <= prev {
+            return .None
+        }
+        t.entries.push((actor, name))
+        prev = actor
+        i += 1u64
+    }
+    if r.at != r.data.len() {
+        return .None
+    }
+    .Some(t)
+}
+
+pub fn Doc.actor_table(d: Doc) -> ActorTable {
+    let t = ActorTable.new()
+    let keys = d.actor_names.keys()
+    let i = 0u64
+    while i < keys.len() {
+        let actor = keys[i]
+        if d.actor_names.lookup(actor) is .Some(name) {
+            let _ = t.set(actor, name)
+        }
+        i += 1u64
+    }
+    t
+}
+
+pub fn encode_snapshot_state(doc: Doc) -> Vec<u8> {
+    let v: Vec<u8> = []
+    wput_magic(mut v, 87u8, 69u8, 70u8, 83u8)
+    wput_u32(mut v, doc.actor)
+    wput_u64(mut v, doc.next_seq)
+    wput_u64(mut v, doc.lamport)
+    wput_version_vector(mut v, doc.version.clone())
+    wput_known_set(mut v, doc.known.clone())
+    if doc.order_mode == .RgaV1 {
+        v.push_byte(0u8)
+    } else if doc.order_mode == .FugueV1 {
+        v.push_byte(1u8)
+    } else {
+        v.push_byte(2u8)
+    }
+    // Actor table sorted by actor.
+    let t = doc.actor_table()
+    wput_u64(mut v, t.entries.len())
+    for e in t.entries {
+        wput_u32(mut v, e.0)
+        wput_str(mut v, e.1)
+    }
+    // Active physical runs in run_ranges order.
+    wput_u64(mut v, doc.run_ranges.len())
+    for rr in doc.run_ranges {
+        let f = doc.frags[rr.frag.to_u64()]
+        wput_frag_id(mut v, f.id)
+        wput_edit_id(mut v, f.edit)
+        wput_anchor(mut v, f.parent)
+        wput_u64(mut v, f.lamport)
+        wput_u32(mut v, f.seq_len)
+        wput_u64(mut v, f.text.len())
+        let tb: [u8] = f.text.view_of()
+        if f.text.len() > 0u64 {
+            v.push_bytes(tb[0..f.text.len()])
+        }
+        wput_u64(mut v, f.edit_ends.len())
+        for e in f.edit_ends {
+            wput_u32(mut v, e)
+        }
+        if doc.order_mode != .RgaV1 {
+            match doc.fugue_meta.get_view(f.id) {
+                .Some(meta) => {
+                    wput_origin(mut v, meta.left)
+                    wput_origin(mut v, meta.right)
+                    wput_side(mut v, meta.side)
+                }
+                .None => {
+                    wput_origin(mut v, .Start)
+                    wput_origin(mut v, .End)
+                    wput_side(mut v, .Right)
+                }
+            }
+        }
+    }
+    // Deletes in table order (targets/delete ids index preserved).
+    wput_u64(mut v, doc.deletes.len())
+    for del in doc.deletes {
+        wput_edit_id(mut v, del.id)
+        wput_u32(mut v, del.actor)
+        wput_u64(mut v, del.seq)
+        wput_u64(mut v, del.lamport)
+        wput_version_vector(mut v, del.version)
+        wput_known_set(mut v, del.observed)
+        wput_u64(mut v, del.targets.len())
+        for t in del.targets {
+            wput_frag_id(mut v, t.frag)
+            wput_u32(mut v, t.start)
+            wput_u32(mut v, t.end)
+        }
+    }
+    // Undo state sorted deterministically by (actor, seq).
+    let keys: Vec<EditId> = doc.undo_state.keys()
+    let sorted: Vec<EditId> = []
+    for k in keys {
+        let j = sorted.len()
+        let pos = j
+        let p = pos
+        let mut_l = 0u64
+        let mut_h = j
+        while mut_l < mut_h {
+            let mid = (mut_l + mut_h) / 2u64
+            let e = sorted[mid]
+            if e.actor < k.actor || (e.actor == k.actor && e.seq < k.seq) {
+                mut_l = mid + 1u64
+            } else {
+                mut_h = mid
+            }
+        }
+        sorted.push(k)
+        let i = sorted.len() - 1u64
+        while i > mut_l {
+            sorted.items.set(i, sorted[i - 1u64])
+            i -= 1u64
+        }
+        sorted.items.set(mut_l, k)
+    }
+    wput_u64(mut v, sorted.len())
+    for k in sorted {
+        wput_edit_id(mut v, k)
+        if doc.undo_state.get_view(k) is .Some(st) {
+            wput_u64(mut v, st.count)
+            wput_u64(mut v, st.lamport)
+            wput_u32(mut v, st.actor)
+            wput_u64(mut v, st.seq)
+        }
+    }
+    wput_txns(mut v, doc.undo_stack)
+    wput_txns(mut v, doc.redo_stack)
+    v
+}
+
+priv fn wput_txns(mut v: Vec<u8>, txns: Vec<Transaction>) {
+    wput_u64(mut v, txns.len())
+    for t in txns {
+        wput_u32(mut v, t.id.actor)
+        wput_u64(mut v, t.id.seq)
+        wput_u32(mut v, t.actor)
+        match t.single {
+            .Some(e) => {
+                v.push_byte(1u8)
+                wput_edit_id(mut v, e)
+            }
+            .None => v.push_byte(0u8)
+        }
+        wput_u64(mut v, t.edits.len())
+        for e in t.edits {
+            wput_edit_id(mut v, e)
+        }
+    }
+}
+
+priv fn wread_txns(mut r: WReader) -> Option<Vec<Transaction>> {
+    let n = match wread_count(mut r, 5u64) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let out: Vec<Transaction> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let ida = match wread_u32(mut r) { .Some(x) => x, .None => return .None }
+        let ids = match wread_u64(mut r) { .Some(x) => x, .None => return .None }
+        let actor = match wread_u32(mut r) { .Some(x) => x, .None => return .None }
+        let has_single = match wread_u8(mut r) { .Some(x) => x, .None => return .None }
+        let single: Option<EditId> = if has_single == 0u8 {
+            .None
+        } else if has_single == 1u8 {
+            match wread_edit_id(mut r) { .Some(x) => .Some(x), .None => return .None }
+        } else {
+            return .None
+        }
+        let en = match wread_count(mut r, 2u64) { .Some(x) => x, .None => return .None }
+        let edits: Vec<EditId> = Vec.with_capacity(en)
+        let j = 0u64
+        while j < en {
+            match wread_edit_id(mut r) {
+                .Some(x) => edits.push(x),
+                .None => return .None,
+            }
+            j += 1u64
+        }
+        out.push(Transaction {
+            id: TransactionId { actor: ida, seq: ids },
+            actor,
+            edits,
+            single,
+        })
+        i += 1u64
+    }
+    .Some(out)
+}
+
+priv fn wlink_child(mut d: Doc, pid: FragmentId, child_idx: u32) {
+    let new_children = match d.children.get_view(pid) {
+        .Some(kids) => {
+            let cc = kids.count()
+            let l = 0u64
+            let h = cc
+            while l < h {
+                let mid = (l + h) / 2u64
+                if child_before(d.frags, child_idx, kids.at(mid)) {
+                    h = mid
+                } else {
+                    l = mid + 1u64
+                }
+            }
+            let pos = l
+            let first = if pos == 0u64 { child_idx } else { kids.at(0u64) }
+            let rest: Vec<u32> = Vec.with_capacity(cc)
+            if pos == 0u64 {
+                let i = 0u64
+                while i < cc {
+                    rest.push(kids.at(i))
+                    i += 1u64
+                }
+            } else {
+                let i = 1u64
+                while i < pos {
+                    rest.push(kids.at(i))
+                    i += 1u64
+                }
+                rest.push(child_idx)
+                let j = pos
+                while j < cc {
+                    rest.push(kids.at(j))
+                    j += 1u64
+                }
+            }
+            Children { first, rest }
+        }
+        .None => Children { first: child_idx, rest: [] }
+    }
+    d.children.insert(pid, new_children)
+}
+
+pub fn decode_snapshot_state(bytes: Vec<u8>) -> Option<Doc> {
+    let r = WReader { data: bytes.clone(), at: 0u64 }
+    if !wread_magic(mut r, 87u8, 69u8, 70u8, 83u8) {
+        return .None
+    }
+    let actor = match wread_u32(mut r) { .Some(x) => x, .None => return .None }
+    let next_seq = match wread_u64(mut r) { .Some(x) => x, .None => return .None }
+    let lamport = match wread_u64(mut r) { .Some(x) => x, .None => return .None }
+    let version = match wread_version_vector(mut r) { .Some(x) => x, .None => return .None }
+    let known = match wread_known_set(mut r) { .Some(x) => x, .None => return .None }
+    let mode_tag = match wread_u8(mut r) { .Some(x) => x, .None => return .None }
+    let mode: OrderingMode = if mode_tag == 0u8 { .RgaV1 } else if mode_tag == 1u8 { .FugueV1 } else if mode_tag == 2u8 { .FugueMaxV1 } else { return .None }
+    let d = Doc.new(actor)
+    d.next_seq = next_seq
+    d.lamport = lamport
+    d.version = version
+    d.known = known
+    d.order_mode = mode
+    let nnames = match wread_count(mut r, 2u64) { .Some(x) => x, .None => return .None }
+    let ni = 0u64
+    while ni < nnames {
+        let na = match wread_u32(mut r) { .Some(x) => x, .None => return .None }
+        let nm = match wread_str(mut r) { .Some(x) => x, .None => return .None }
+        if !d.set_actor_name(na, nm) {
+            return .None
+        }
+        ni += 1u64
+    }
+    let nruns = match wread_count(mut r, 8u64) { .Some(x) => x, .None => return .None }
+    let ri = 0u64
+    while ri < nruns {
+        let id = match wread_frag_id(mut r) { .Some(x) => x, .None => return .None }
+        let edit = match wread_edit_id(mut r) { .Some(x) => x, .None => return .None }
+        let parent = match wread_anchor(mut r) { .Some(x) => x, .None => return .None }
+        let flam = match wread_u64(mut r) { .Some(x) => x, .None => return .None }
+        let slen = match wread_u32(mut r) { .Some(x) => x, .None => return .None }
+        if slen == 0u32 {
+            return .None
+        }
+        let text = match wread_bytes(mut r) { .Some(x) => x, .None => return .None }
+        let ne = match wread_u64(mut r) { .Some(x) => x, .None => return .None }
+        let ends: Vec<u32> = Vec.with_capacity(ne)
+        let prev_end = 0u64
+        let j = 0u64
+        while j < ne {
+            let en = match wread_u32(mut r) { .Some(x) => x, .None => return .None }
+            let eu = en.to_u64()
+            if eu > text.len() || eu < prev_end {
+                return .None
+            }
+            ends.push(en)
+            prev_end = eu
+            j += 1u64
+        }
+        if slen == 1u32 {
+            if ne != 0u64 {
+                return .None
+            }
+        } else {
+            if ne != slen.to_u64() - 1u64 || prev_end != text.len() {
+                return .None
+            }
+        }
+        if mode != .RgaV1 {
+            let left = match wread_origin(mut r) { .Some(x) => x, .None => return .None }
+            let right = match wread_origin(mut r) { .Some(x) => x, .None => return .None }
+            let side = match wread_side(mut r) { .Some(x) => x, .None => return .None }
+            d.fugue_meta.insert(id, FugueMeta { left, right, side })
+        }
+        let f = Fragment {
+            id,
+            edit,
+            parent,
+            lamport: flam,
+            text,
+            seq_len: slen,
+            edit_ends: ends,
+        }
+        d.frags.push(f)
+        d.run_targets.push([])
+        d.frag_hidden.push([])
+        d.frag_dirty.push(false)
+        d.frag_sub.push(0u64)
+        d.frag_sub_dirty.push(true)
+        d.frag_child_prefix.push([])
+        d.frag_child_prefix_dirty.push(true)
+        d.logical_fragments += slen.to_u64()
+        let fi = (d.frags.len() - 1u64).to_u32()
+        run_range_insert(mut d.run_ranges, RunRange {
+            actor: id.actor,
+            seq_start: id.seq,
+            seq_len: slen,
+            frag: fi,
+        })
+        ri += 1u64
+    }
+    // Validate run ranges sorted, non-overlapping and no seq overflow.
+    let pr = 0u32
+    let pend = 0u64
+    let rri = 0u64
+    while rri < d.run_ranges.len() {
+        let rr = d.run_ranges[rri]
+        if rr.seq_len == 0u32 || rr.seq_start == 0u64 {
+            return .None
+        }
+        let rend = rr.seq_start + rr.seq_len.to_u64()
+        if rend < rr.seq_start {
+            return .None
+        }
+        if rri > 0u64 {
+            if rr.actor < pr || (rr.actor == pr && rr.seq_start < pend) {
+                return .None
+            }
+        }
+        pr = rr.actor
+        pend = rend
+        rri += 1u64
+    }
+    let ndel = match wread_count(mut r, 8u64) { .Some(x) => x, .None => return .None }
+    let di = 0u64
+    while di < ndel {
+        let did = match wread_edit_id(mut r) { .Some(x) => x, .None => return .None }
+        let dactor = match wread_u32(mut r) { .Some(x) => x, .None => return .None }
+        let dseq = match wread_u64(mut r) { .Some(x) => x, .None => return .None }
+        let dlam = match wread_u64(mut r) { .Some(x) => x, .None => return .None }
+        let dver = match wread_version_vector(mut r) { .Some(x) => x, .None => return .None }
+        let dobs = match wread_known_set(mut r) { .Some(x) => x, .None => return .None }
+        let nt = match wread_count(mut r, 4u64) { .Some(x) => x, .None => return .None }
+        let targets: Vec<DeleteTarget> = Vec.with_capacity(nt)
+        let ti = 0u64
+        while ti < nt {
+            let tf = match wread_frag_id(mut r) { .Some(x) => x, .None => return .None }
+            let ts = match wread_u32(mut r) { .Some(x) => x, .None => return .None }
+            let te = match wread_u32(mut r) { .Some(x) => x, .None => return .None }
+            targets.push(DeleteTarget { frag: tf, start: ts, end: te })
+            ti += 1u64
+        }
+        let del = DeleteOp {
+            id: did,
+            actor: dactor,
+            seq: dseq,
+            lamport: dlam,
+            version: dver,
+            observed: dobs,
+            targets,
+        }
+        if !valid_delete(del) || d.delete_index.contains(did) {
+            return .None
+        }
+        let idx = d.deletes.len().to_u32()
+        d.deletes.push(del)
+        d.delete_index.insert(did, idx)
+        di += 1u64
+    }
+    let nus = match wread_count(mut r, 8u64) { .Some(x) => x, .None => return .None }
+    let ui = 0u64
+    while ui < nus {
+        let e = match wread_edit_id(mut r) { .Some(x) => x, .None => return .None }
+        if d.undo_state.contains(e) {
+            return .None
+        }
+        let cnt = match wread_u64(mut r) { .Some(x) => x, .None => return .None }
+        let ulam = match wread_u64(mut r) { .Some(x) => x, .None => return .None }
+        let uact = match wread_u32(mut r) { .Some(x) => x, .None => return .None }
+        let useq = match wread_u64(mut r) { .Some(x) => x, .None => return .None }
+        d.undo_state.insert(e, UndoState {
+            count: cnt,
+            lamport: ulam,
+            actor: uact,
+            seq: useq,
+        })
+        ui += 1u64
+    }
+    match wread_txns(mut r) {
+        .Some(x) => d.undo_stack = x,
+        .None => return .None,
+    }
+    match wread_txns(mut r) {
+        .Some(x) => d.redo_stack = x,
+        .None => return .None,
+    }
+    if r.at != r.data.len() {
+        return .None
+    }
+    let nfi = d.frags.len()
+    let fi = 0u64
+    while fi < nfi {
+        if mode == .RgaV1 {
+            let f = d.frags[fi]
+            match f.parent.frag {
+                .Some(pid) => wlink_child(mut d, pid, fi.to_u32()),
+                .None => {
+                    let rc = d.roots.len()
+                    let l = 0u64
+                    let h = rc
+                    while l < h {
+                        let mid = (l + h) / 2u64
+                        if child_before(d.frags, fi.to_u32(), d.roots[mid]) {
+                            h = mid
+                        } else {
+                            l = mid + 1u64
+                        }
+                    }
+                    d.roots.push(fi.to_u32())
+                    let j = d.roots.len() - 1u64
+                    while j > l {
+                        d.roots.items.set(j, d.roots[j - 1u64])
+                        j -= 1u64
+                    }
+                    d.roots.items.set(l, fi.to_u32())
+                }
+            }
+        }
+        d.frag_dirty.items.set(fi, true)
+        d.dirty_frags.push(fi.to_u32())
+        fi += 1u64
+    }
+    rebuild_target_indexes(mut d)
+    refresh_visibility(mut d)
+    if mode != .RgaV1 {
+        fugue_attach_loaded(mut d)
+    }
+    invalidate_all_sub(mut d)
+    rebuild(mut d)
+    .Some(d)
+}

@@ -1,0 +1,882 @@
+namespace weft
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct FugueElementId {
+    pub frag: FragmentId,
+    pub byte: u32,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum FugueOrigin {
+    Start,
+    End,
+    Element { frag: FragmentId, byte: u32 },
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum FugueSide {
+    Left,
+    Right,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum OrderingMode {
+    RgaV1,
+    FugueV1,
+    FugueMaxV1,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct FugueMeta {
+    pub left: FugueOrigin,
+    pub right: FugueOrigin,
+    pub side: FugueSide,
+}
+
+pub struct FugueInsertOp {
+    pub insert: InsertOp,
+    pub left: FugueOrigin,
+    pub right: FugueOrigin,
+    pub side: FugueSide,
+}
+
+priv fn fugue_elem_before(a: FugueElementId, b: FugueElementId) -> bool {
+    if a.frag.actor != b.frag.actor {
+        return a.frag.actor < b.frag.actor
+    }
+    if a.frag.seq != b.frag.seq {
+        return a.frag.seq < b.frag.seq
+    }
+    a.byte < b.byte
+}
+
+priv fn fugue_origin_key(o: FugueOrigin) -> Option<FugueElementId> {
+    match o {
+        .Element { frag, byte } => .Some(FugueElementId { frag, byte }),
+        _ => .None
+    }
+}
+
+priv fn fugue_elem_origin(frag: FragmentId, byte: u32) -> FugueOrigin {
+    FugueOrigin.Element { frag, byte }
+}
+
+priv fn fugue_elem_of_anchor(a: Anchor) -> Option<FugueElementId> {
+    match a.frag {
+        .Some(frag) => .Some(FugueElementId { frag, byte: a.offset }),
+        .None => .None
+    }
+}
+
+priv fn fugue_elem_physical(doc: Doc, elem: FugueElementId) -> Option<(u32, u64)> {
+    let loc = match find_active_logical(doc, elem.frag) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let fi = loc.0
+    let li = loc.1
+    let f = doc.frags[fi.to_u64()]
+    let llen = frag_logical_len(f, li)
+    if elem.byte.to_u64() >= llen {
+        return .None
+    }
+    let base = frag_logical_start(f, li)
+    .Some((fi, base + elem.byte.to_u64()))
+}
+
+priv fn fugue_byte_hidden(doc: Doc, fi: u32, abs_byte: u64) -> bool {
+    let ivs = doc.frag_hidden[fi.to_u64()]
+    let l = 0u64
+    let h = ivs.len()
+    let mut_lo = l
+    let mut_hi = h
+    while mut_lo < mut_hi {
+        let mid = (mut_lo + mut_hi) / 2u64
+        if ivs[mid].1.to_u64() <= abs_byte {
+            mut_lo = mid + 1u64
+        } else {
+            mut_hi = mid
+        }
+    }
+    if mut_lo < ivs.len() {
+        let iv = ivs[mut_lo]
+        return iv.0.to_u64() <= abs_byte && abs_byte < iv.1.to_u64()
+    }
+    false
+}
+
+priv fn fugue_elem_visible(doc: Doc, elem: FugueElementId) -> bool {
+    match fugue_elem_physical(doc, elem) {
+        .Some(loc) => !fugue_byte_hidden(doc, loc.0, loc.1),
+        .None => false
+    }
+}
+
+priv struct FugueWalkAction {
+    kind: u8, // 0 visit, 1 emit, 2 done
+    elem: FugueElementId,
+}
+
+priv fn fugue_push_children(
+    mut stack: Vec<FugueWalkAction>,
+    doc: Doc,
+    parent: Option<FugueElementId>,
+    kind: u8,
+) {
+    match parent {
+        .None => {
+            let lv: [FugueElementId] = doc.fugue_root_left.view_of()
+            let rv: [FugueElementId] = doc.fugue_root_right.view_of()
+            let il = lv.len()
+            let mut_il = il
+            while mut_il > 0u64 {
+                mut_il -= 1u64
+                stack.push(FugueWalkAction { kind, elem: lv[mut_il] })
+            }
+            let ir = rv.len()
+            let mut_ir = ir
+            while mut_ir > 0u64 {
+                mut_ir -= 1u64
+                stack.push(FugueWalkAction { kind, elem: rv[mut_ir] })
+            }
+        }
+        .Some(k) => {
+            match doc.fugue_left.get_view(k) {
+                .Some(v) => {
+                    let n = v.len()
+                    let mut_i = n
+                    while mut_i > 0u64 {
+                        mut_i -= 1u64
+                        stack.push(FugueWalkAction { kind, elem: v[mut_i] })
+                    }
+                }
+                .None => ()
+            }
+            match doc.fugue_right.get_view(k) {
+                .Some(v) => {
+                    let n = v.len()
+                    let mut_i = n
+                    while mut_i > 0u64 {
+                        mut_i -= 1u64
+                        stack.push(FugueWalkAction { kind, elem: v[mut_i] })
+                    }
+                }
+                .None => ()
+            }
+        }
+    }
+}
+
+priv fn fugue_element_order(doc: Doc) -> Vec<FugueElementId> {
+    let out: Vec<FugueElementId> = []
+    let stack: Vec<FugueWalkAction> = []
+    fugue_push_children(mut stack, doc, .None, 0u8)
+    while stack.len() > 0u64 {
+        let act = match stack.try_pop() {
+            .Some(x) => x,
+            .None => break,
+        }
+        let e = act.elem
+        if act.kind == 0u8 {
+            // Visit: push done, right children, emit, left children in LIFO order.
+            stack.push(FugueWalkAction { kind: 2u8, elem: e })
+            match doc.fugue_right.get_view(e) {
+                .Some(v) => {
+                    let n = v.len()
+                    let mut_i = n
+                    while mut_i > 0u64 {
+                        mut_i -= 1u64
+                        stack.push(FugueWalkAction { kind: 0u8, elem: v[mut_i] })
+                    }
+                }
+                .None => ()
+            }
+            stack.push(FugueWalkAction { kind: 1u8, elem: e })
+            match doc.fugue_left.get_view(e) {
+                .Some(v) => {
+                    let n = v.len()
+                    let mut_i = n
+                    while mut_i > 0u64 {
+                        mut_i -= 1u64
+                        stack.push(FugueWalkAction { kind: 0u8, elem: v[mut_i] })
+                    }
+                }
+                .None => ()
+            }
+        } else if act.kind == 1u8 {
+            out.push(e)
+        }
+    }
+    out
+}
+
+priv fn fugue_rank_map(doc: Doc) -> Map<FugueElementId, u64> {
+    let ord = fugue_element_order(doc)
+    let m: Map<FugueElementId, u64> = Map.new()
+    let i = 0u64
+    while i < ord.len() {
+        m.insert(ord[i], i + 1u64)
+        i += 1u64
+    }
+    m
+}
+
+priv fn fugue_elem_right_origin(doc: Doc, elem: FugueElementId) -> FugueOrigin {
+    match doc.fugue_meta.get_view(elem.frag) {
+        .Some(m) => m.right,
+        .None => FugueOrigin.End
+    }
+}
+
+priv fn fugue_insert_sorted_child(
+    mut doc: Doc,
+    parent: Option<FugueElementId>,
+    side: FugueSide,
+    elem: FugueElementId,
+    ranks: Map<FugueElementId, u64>,
+) {
+    let old: Vec<FugueElementId> = match parent {
+        .None => if side == .Left { doc.fugue_root_left.clone() } else { doc.fugue_root_right.clone() },
+        .Some(p) => {
+            if side == .Left {
+                match doc.fugue_left.lookup(p) { .Some(v) => v, .None => [] }
+            } else {
+                match doc.fugue_right.lookup(p) { .Some(v) => v, .None => [] }
+            }
+        }
+    }
+    let n = old.len()
+    let new: Vec<FugueElementId> = Vec.with_capacity(n + 1u64)
+    let inserted = false
+    let ro_new = fugue_elem_right_origin(doc, elem)
+    let rk_new = match ro_new {
+        .End => 18446744073709551615u64,
+        .Start => 0u64,
+        .Element { frag, byte } => match ranks.lookup(FugueElementId { frag, byte }) {
+            .Some(r) => r,
+            .None => 0u64,
+        }
+    }
+    let i = 0u64
+    while i < n {
+        let cur = old[i]
+        if !inserted {
+            let before = if doc.order_mode == .FugueMaxV1 && side == .Right {
+                let ro_cur = fugue_elem_right_origin(doc, cur)
+                let rk_cur = match ro_cur {
+                    .End => 18446744073709551615u64,
+                    .Start => 0u64,
+                    .Element { frag, byte } => match ranks.lookup(FugueElementId { frag, byte }) {
+                        .Some(r) => r,
+                        .None => 0u64,
+                    }
+                }
+                rk_new > rk_cur || (rk_new == rk_cur && fugue_elem_before(elem, cur))
+            } else {
+                fugue_elem_before(elem, cur)
+            }
+            if before {
+                new.push(elem)
+                inserted = true
+            }
+        }
+        new.push(cur)
+        i += 1u64
+    }
+    if !inserted {
+        new.push(elem)
+    }
+    match parent {
+        .None => {
+            if side == .Left {
+                doc.fugue_root_left = new
+            } else {
+                doc.fugue_root_right = new
+            }
+        }
+        .Some(p) => {
+            if side == .Left {
+                doc.fugue_left.insert(p, new)
+            } else {
+                doc.fugue_right.insert(p, new)
+            }
+        }
+    }
+}
+
+priv fn fugue_pending_contains(doc: Doc, fi: u32) -> bool {
+    let i = 0u64
+    while i < doc.fugue_pending.len() {
+        if doc.fugue_pending[i] == fi {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn fugue_origin_present(doc: Doc, o: FugueOrigin) -> bool {
+    match o {
+        .Start => true,
+        .End => true,
+        .Element { frag, byte } => {
+            match find_active_logical(doc, frag) {
+                .Some(loc) => {
+                    if fugue_pending_contains(doc, loc.0) {
+                        return false
+                    }
+                    let f = doc.frags[loc.0.to_u64()]
+                    byte.to_u64() < frag_logical_len(f, loc.1)
+                }
+                .None => false
+            }
+        }
+    }
+}
+
+priv fn fugue_try_attach(mut d: Doc, fi: u32) -> bool {
+    let f = d.frags[fi.to_u64()]
+    let meta = match d.fugue_meta.get_view(f.id) {
+        .Some(m) => m.clone(),
+        .None => return false,
+    }
+    if meta.side == .Left && meta.right is .End {
+        return false
+    }
+    if meta.side == .Right && meta.left is .End {
+        return false
+    }
+    if meta.side == .Right && meta.left is .Start {
+        // root right child: no origin element needed
+    } else if !fugue_origin_present(d, meta.left) {
+        return false
+    }
+    if !fugue_origin_present(d, meta.right) {
+        return false
+    }
+    let ranks = if d.order_mode == .FugueMaxV1 {
+        fugue_rank_map(d)
+    } else {
+        Map.new()
+    }
+    let tlen = f.text.len()
+    let b = 0u64
+    while b < tlen {
+        let elem = FugueElementId { frag: f.id, byte: b.to_u32() }
+        if b == 0u64 {
+            if meta.side == .Right {
+                match meta.left {
+                    .Start => {
+                        fugue_insert_sorted_child(mut d, .None, .Right, elem, ranks)
+                    }
+                    .Element { frag, byte } => {
+                        fugue_insert_sorted_child(
+                            mut d,
+                            .Some(FugueElementId { frag, byte }),
+                            .Right,
+                            elem,
+                            ranks,
+                        )
+                    }
+                    _ => return false
+                }
+            } else {
+                match meta.right {
+                    .Element { frag, byte } => {
+                        fugue_insert_sorted_child(
+                            mut d,
+                            .Some(FugueElementId { frag, byte }),
+                            .Left,
+                            elem,
+                            ranks,
+                        )
+                    }
+                    _ => return false
+                }
+            }
+        } else {
+            let prev = FugueElementId { frag: f.id, byte: (b - 1u64).to_u32() }
+            fugue_insert_sorted_child(mut d, .Some(prev), .Right, elem, ranks)
+        }
+        b += 1u64
+    }
+    true
+}
+
+priv fn fugue_flush_pending(mut d: Doc) {
+    loop {
+        if d.fugue_pending.len() == 0u64 {
+            return
+        }
+        let old = d.fugue_pending.clone()
+        let next: Vec<u32> = []
+        let progress = false
+        for fi in old {
+            if fugue_try_attach(mut d, fi) {
+                progress = true
+            } else {
+                next.push(fi)
+            }
+        }
+        d.fugue_pending = next
+        if !progress {
+            return
+        }
+    }
+}
+
+priv fn fugue_queue_attach(mut d: Doc, fi: u32) {
+    if fugue_try_attach(mut d, fi) {
+        // Attach may make pending origins available.
+        fugue_flush_pending(mut d)
+    } else if !fugue_pending_contains(d, fi) {
+        d.fugue_pending.push(fi)
+    }
+}
+
+priv fn rebuild_fugue(mut d: Doc) {
+    // Refresh visibility is called by rebuild() before dispatching here.
+    let pieces = fugue_emit_pieces(d)
+    d.root = tree_from_pieces(mut d.nodes, move pieces)
+    clear_tail(mut d)
+    d.last_frag = .None
+}
+
+priv fn fugue_emit_pieces(doc: Doc) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let order = fugue_element_order(doc)
+    let cur_fi = 0u32
+    let cur_start = 0u64
+    let cur_end = 0u64
+    let have = false
+    let flush = false
+    let i = 0u64
+    while i < order.len() {
+        let elem = order[i]
+        let vis = fugue_elem_visible(doc, elem)
+        if vis {
+            match fugue_elem_physical(doc, elem) {
+                .Some(loc) => {
+                    let fi = loc.0
+                    let ab = loc.1
+                    if have && cur_fi == fi && cur_end == ab && (cur_end - cur_start) < PIECE_CHUNK {
+                        cur_end = ab + 1u64
+                    } else {
+                        if have {
+                            let f = doc.frags[cur_fi.to_u64()]
+                            let lines = frag_count_lines(f, cur_start, cur_end)
+                            out.push(Piece {
+                                frag_idx: cur_fi,
+                                start: cur_start.to_u32(),
+                                end: cur_end.to_u32(),
+                                lines: lines.to_u32(),
+                            })
+                        }
+                        cur_fi = fi
+                        cur_start = ab
+                        cur_end = ab + 1u64
+                        have = true
+                    }
+                }
+                .None => ()
+            }
+        }
+        i += 1u64
+    }
+    if have {
+        let f = doc.frags[cur_fi.to_u64()]
+        let lines = frag_count_lines(f, cur_start, cur_end)
+        out.push(Piece {
+            frag_idx: cur_fi,
+            start: cur_start.to_u32(),
+            end: cur_end.to_u32(),
+            lines: lines.to_u32(),
+        })
+    }
+    out
+}
+
+priv fn resolve_fugue(doc: Doc, anchor: Anchor) -> u64 {
+    let target = match anchor.frag {
+        .Some(id) => id,
+        .None => return 0u64,
+    }
+    let loc = match find_active_logical(doc, target) {
+        .Some(x) => x,
+        .None => return 0u64,
+    }
+    let fi = loc.0
+    let li = loc.1
+    let frag = doc.frags[fi.to_u64()]
+    let llen = frag_logical_len(frag, li)
+    if llen == 0u64 {
+        return 0u64
+    }
+    let kraw = anchor.offset.to_u64()
+    let target_byte = if kraw < llen { kraw } else { llen - 1u64 }
+    let target_elem = FugueElementId { frag: target, byte: target_byte.to_u32() }
+    let stack: Vec<FugueWalkAction> = []
+    fugue_push_children(mut stack, doc, .None, 0u8)
+    let prefix = 0u64
+    let before_left = 0u64
+    let before_node = 0u64
+    let after_node = 0u64
+    let after_done = 0u64
+    let seen = false
+    while stack.len() > 0u64 {
+        let act = match stack.try_pop() {
+            .Some(x) => x,
+            .None => break,
+        }
+        let e = act.elem
+        if act.kind == 0u8 {
+            if e == target_elem {
+                before_left = prefix
+            }
+            stack.push(FugueWalkAction { kind: 2u8, elem: e })
+            match doc.fugue_right.get_view(e) {
+                .Some(v) => {
+                    let n = v.len()
+                    let mut_i = n
+                    while mut_i > 0u64 {
+                        mut_i -= 1u64
+                        stack.push(FugueWalkAction { kind: 0u8, elem: v[mut_i] })
+                    }
+                }
+                .None => ()
+            }
+            stack.push(FugueWalkAction { kind: 1u8, elem: e })
+            match doc.fugue_left.get_view(e) {
+                .Some(v) => {
+                    let n = v.len()
+                    let mut_i = n
+                    while mut_i > 0u64 {
+                        mut_i -= 1u64
+                        stack.push(FugueWalkAction { kind: 0u8, elem: v[mut_i] })
+                    }
+                }
+                .None => ()
+            }
+        } else if act.kind == 1u8 {
+            if e == target_elem {
+                before_node = prefix
+                seen = true
+            }
+            if fugue_elem_visible(doc, e) {
+                prefix += 1u64
+            }
+            if e == target_elem {
+                after_node = prefix
+            }
+        } else {
+            if e == target_elem {
+                after_done = prefix
+                break
+            }
+        }
+    }
+    if !seen {
+        return 0u64
+    }
+    if kraw < llen {
+        if anchor.bias_right { before_node } else { before_left }
+    } else {
+        if kraw > llen {
+            after_done
+        } else if anchor.bias_right {
+            after_done
+        } else {
+            after_node
+        }
+    }
+}
+
+priv fn fugue_local_origins(doc: Doc, offset0: u64) -> (FugueOrigin, FugueOrigin, FugueSide) {
+    let total = doc.byte_len()
+    let offset = umin(offset0, total)
+    let full = fugue_element_order(doc)
+    if offset == 0u64 {
+        let right: FugueOrigin = if full.len() == 0u64 {
+            .End
+        } else {
+            fugue_elem_origin(full[0u64].frag, full[0u64].byte)
+        }
+        let has_right = doc.fugue_root_right.len() > 0u64
+        if !has_right {
+            return (.Start, right, .Right)
+        }
+        if right is .End {
+            return (.Start, right, .Right)
+        }
+        return (.Start, right, .Left)
+    }
+    let cum = 0u64
+    let left_elem = FugueElementId { frag: FragmentId { actor: 0u32, seq: 0u64 }, byte: 0u32 }
+    let found = false
+    let left_idx = 0u64
+    let i = 0u64
+    while i < full.len() {
+        let elem = full[i]
+        if fugue_elem_visible(doc, elem) {
+            cum += 1u64
+            if cum == offset {
+                left_elem = elem
+                left_idx = i
+                found = true
+                break
+            }
+        }
+        i += 1u64
+    }
+    if !found {
+        return (.Start, .End, .Right)
+    }
+    let left = fugue_elem_origin(left_elem.frag, left_elem.byte)
+    let right: FugueOrigin = if left_idx + 1u64 < full.len() {
+        let ne = full[left_idx + 1u64]
+        fugue_elem_origin(ne.frag, ne.byte)
+    } else {
+        .End
+    }
+    let has_right = match doc.fugue_right.lookup(left_elem) {
+        .Some(v) => v.len() > 0u64,
+        .None => false
+    }
+    if !has_right || right is .End {
+        (left, right, .Right)
+    } else {
+        (left, right, .Left)
+    }
+}
+
+priv fn make_fugue_op(
+    d: Doc,
+    id: FragmentId,
+    edit: EditId,
+    seq: u64,
+    lamport: u64,
+    text: str,
+    left: FugueOrigin,
+    right: FugueOrigin,
+    side: FugueSide,
+) -> FugueInsertOp {
+    let parent = match left {
+        .Element { frag, byte } => Anchor {
+            frag: .Some(frag),
+            offset: (byte + 1u32),
+            bias_right: true,
+        },
+        _ => Anchor.root(),
+    }
+    FugueInsertOp {
+        insert: InsertOp {
+            id,
+            edit,
+            actor: d.actor,
+            seq,
+            parent,
+            text: text.clone(),
+            lamport,
+        },
+        left,
+        right,
+        side,
+    }
+}
+
+priv fn fugue_local_insert(mut d: Doc, offset: u64, text: str) -> FugueInsertOp {
+    flush_tail(mut d)
+    let origins = fugue_local_origins(d, offset)
+    let seq = d.next_seq
+    d.next_seq += 1u64
+    d.lamport += 1u64
+    let id = FragmentId { actor: d.actor, seq }
+    let edit = EditId { actor: d.actor, seq }
+    let op = make_fugue_op(d, id, edit, seq, d.lamport, text, origins.0, origins.1, origins.2)
+    let _ = apply_fugue_insert_state(mut d, op)
+    refresh_visibility(mut d)
+    rebuild(mut d)
+    record_edit(mut d, edit)
+    d.outbox.push(Op.FugueInsert { op: op.clone() })
+    op
+}
+
+pub fn valid_fugue_insert(op: FugueInsertOp) -> bool {
+    if !valid_insert(op.insert) {
+        return false
+    }
+    if op.side == .Left {
+        if op.right is .End || op.right is .Start {
+            return false
+        }
+        if op.right is .Element { frag: f, .. } {
+            if f.actor == op.insert.id.actor && f.seq == op.insert.id.seq {
+                return false
+            }
+        }
+    } else {
+        if op.left is .End {
+            return false
+        }
+        if op.left is .Element { frag: f, .. } {
+            if f.actor == op.insert.id.actor && f.seq == op.insert.id.seq {
+                return false
+            }
+        }
+    }
+    if op.left is .Element { frag: lf, .. } {
+        if lf.actor == op.insert.id.actor && lf.seq == op.insert.id.seq {
+            return false
+        }
+    }
+    if op.right is .Element { frag: rf, .. } {
+        if rf.actor == op.insert.id.actor && rf.seq == op.insert.id.seq {
+            return false
+        }
+    }
+    true
+}
+
+priv fn apply_fugue_insert_state(mut d: Doc, op: FugueInsertOp) -> bool {
+    if d.order_mode == .RgaV1 || !valid_fugue_insert(op) {
+        return false
+    }
+    if !accept_id(mut d, op.insert.id.actor, op.insert.id.seq) {
+        return false
+    }
+    let ins = op.insert
+    let edit = EditId { actor: ins.id.actor, seq: ins.id.seq }
+    let frag = Fragment {
+        id: ins.id,
+        edit,
+        parent: ins.parent,
+        lamport: ins.lamport,
+        text: bytes_from_str(ins.text),
+        seq_len: 1u32,
+        edit_ends: [],
+    }
+    let idx = d.frags.len().to_u32()
+    d.frags.push(frag)
+    d.run_targets.push([])
+    d.frag_hidden.push([])
+    d.frag_dirty.push(false)
+    d.frag_sub.push(0u64)
+    d.frag_sub_dirty.push(true)
+    d.frag_child_prefix.push([])
+    d.frag_child_prefix_dirty.push(true)
+    d.logical_fragments += 1u64
+    d.fugue_meta.insert(ins.id, FugueMeta {
+        left: op.left,
+        right: op.right,
+        side: op.side,
+    })
+    add_run_range_and_targets(mut d, idx)
+    fugue_queue_attach(mut d, idx)
+    d.lamport = umax(d.lamport, ins.lamport)
+    true
+}
+
+priv fn apply_fugue_insert_incremental(mut d: Doc, op: FugueInsertOp) -> bool {
+    if d.order_mode == .RgaV1 || !valid_fugue_insert(op) {
+        return false
+    }
+    if d.known.has(op.insert.id.actor, op.insert.id.seq) {
+        return false
+    }
+    flush_tail(mut d)
+    if !apply_fugue_insert_state(mut d, op) {
+        return false
+    }
+    refresh_visibility(mut d)
+    rebuild(mut d)
+    true
+}
+
+priv fn apply_delete_fugue(mut d: Doc, op: DeleteOp) -> bool {
+    if !valid_delete(op) || d.known.has(op.id.actor, op.id.seq) {
+        return false
+    }
+    flush_tail(mut d)
+    if !apply_delete_state(mut d, op) {
+        return false
+    }
+    refresh_visibility(mut d)
+    rebuild(mut d)
+    true
+}
+
+priv fn apply_undo_fugue(mut d: Doc, op: UndoOp) -> bool {
+    if !valid_undo(op) || d.known.has(op.id.actor, op.id.seq) {
+        return false
+    }
+    flush_tail(mut d)
+    if !apply_undo_state(mut d, op) {
+        return false
+    }
+    refresh_visibility(mut d)
+    rebuild(mut d)
+    true
+}
+
+priv fn fugue_init_base(mut d: Doc) {
+    if d.frags.len() == 0u64 {
+        return
+    }
+    let fi = d.run_ranges[0u64].frag
+    let f = d.frags[fi.to_u64()]
+    let id = f.id
+    d.fugue_meta.insert(id, FugueMeta {
+        left: .Start,
+        right: .End,
+        side: .Right,
+    })
+    let _ = fugue_try_attach(mut d, fi)
+    fugue_flush_pending(mut d)
+    refresh_visibility(mut d)
+    rebuild(mut d)
+}
+
+pub fn Doc.new_with_order(actor: u32, mode: OrderingMode) -> Doc {
+    let d = Doc.new(actor)
+    d.order_mode = mode
+    d
+}
+
+pub fn Doc.from_text_with_order(actor: u32, move text: str, mode: OrderingMode) -> Doc {
+    if mode == .RgaV1 {
+        return Doc.from_text(actor, move text)
+    }
+    let d = Doc.from_text(actor, move text)
+    d.order_mode = mode
+    if d.frags.len() > 0u64 {
+        fugue_init_base(mut d)
+    }
+    d
+}
+
+pub fn Doc.fugue_insert_local(mut d: Doc, offset: u64, text: str) -> FugueInsertOp {
+    fugue_local_insert(mut d, offset, text)
+}
+
+pub fn Doc.order_mode(d: Doc) -> OrderingMode {
+    d.order_mode
+}
+
+// Called by wire snapshot decode after runs/metadata are loaded.
+priv fn fugue_attach_loaded(mut d: Doc) {
+    if d.order_mode == .RgaV1 {
+        return
+    }
+    let n = d.frags.len()
+    let i = 0u64
+    while i < n {
+        let fi = i.to_u32()
+        if fugue_try_attach(mut d, fi) {
+            // no-op
+        } else if d.frags[i].seq_len > 0u32 {
+            d.fugue_pending.push(fi)
+        }
+        i += 1u64
+    }
+    fugue_flush_pending(mut d)
+}

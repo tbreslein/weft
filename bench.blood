@@ -159,6 +159,47 @@ pub fn bench_interleaved_edit_resolve(n: u64) -> u64 {
     sum
 }
 
+pub fn bench_wire_ops(n: u64) -> u64 {
+    let d = Doc.new_from_text(1u32, "base")
+    let i = 0u64
+    while i < n {
+        let _ = d.append_local("x")
+        i += 1u64
+    }
+    let ops = d.take_outbox()
+    let bytes = encode_ops(ops)
+    let decoded = match decode_ops(bytes.clone()) {
+        .Some(x) => x,
+        .None => [],
+    }
+    if decoded.len() != n {
+        return 0u64
+    }
+    let round = encode_ops(decoded)
+    if round == bytes { bytes.len() } else { 0u64 }
+}
+
+pub fn bench_wire_snapshot(n: u64) -> u64 {
+    let d = Doc.from_text_with_order(1u32, "base\nline\n", .FugueV1)
+    let _ = d.set_actor_name(1u32, "alice")
+    let i = 0u64
+    while i < n {
+        let pos = (i * 37u64) % (d.byte_len() + 1u64)
+        let _ = d.fugue_insert_local(pos, "xy")
+        i += 1u64
+    }
+    let bytes = encode_snapshot_state(d)
+    let loaded = match decode_snapshot_state(bytes.clone()) {
+        .Some(x) => x,
+        .None => Doc.new(0u32),
+    }
+    if loaded.text_bytes() == d.text_bytes() && loaded.line_count() == d.line_count() {
+        bytes.len()
+    } else {
+        0u64
+    }
+}
+
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Stdio } {
     let text = bench_lines(1000000u64)
     let t0 = std.time.Timer.start()
@@ -251,6 +292,12 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Stdio } {
     let t11 = std.time.Timer.start()
     let inter_sum = bench_interleaved_edit_resolve(200u64)
     let inter_ns = t11.elapsed_ns()
+    let t12 = std.time.Timer.start()
+    let wire_sum = bench_wire_ops(1000u64)
+    let wire_ns = t12.elapsed_ns()
+    let t13 = std.time.Timer.start()
+    let wsnap_sum = bench_wire_snapshot(300u64)
+    let wsnap_ns = t13.elapsed_ns()
 
     let out = std.bytes.Bytes.new()
     out.push_str("open_1m_lines_ms=")
@@ -299,15 +346,24 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Stdio } {
     out.push_u64(snap_ns / 1000u64)
     out.push_str("\ninterleaved_edit_resolve_200_us=")
     out.push_u64(inter_ns / 1000u64)
+    out.push_str("\nwire_ops_1000_us=")
+    out.push_u64(wire_ns / 1000u64)
+    out.push_str(" wire_ops_bytes=")
+    out.push_u64(wire_sum)
+    out.push_str("\nwire_snapshot_300_us=")
+    out.push_u64(wsnap_ns / 1000u64)
+    out.push_str(" wire_snapshot_bytes=")
+    out.push_u64(wsnap_sum)
     out.push_str("\nchecks_ok=")
     let all_ok = ok1 && ok2 && ok3 && ok4 && ok5 && paste_sum > 0u64
         && remote_sum > 0u64 && undo_sum > 0u64 && query_sum > 0u64
-        && snap_sum > 0u64 && inter_sum > 0u64
+        && snap_sum > 0u64 && inter_sum > 0u64 && wire_sum > 0u64 && wsnap_sum > 0u64
     out.push_str(if all_ok { "true" } else { "false" })
     out.push_byte(10u8)
     try { std.sys.Stdio.write_out(out.view_of())? } catch { std.sys.IoError { .. } => () }
     if ok1 && ok2 && ok3 && ok4 && ok5 && paste_sum > 0u64 && remote_sum > 0u64
-        && undo_sum > 0u64 && query_sum > 0u64 && snap_sum > 0u64 && inter_sum > 0u64 {
+        && undo_sum > 0u64 && query_sum > 0u64 && snap_sum > 0u64 && inter_sum > 0u64
+        && wire_sum > 0u64 && wsnap_sum > 0u64 {
         0u8
     } else {
         1u8

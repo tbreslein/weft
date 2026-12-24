@@ -10,14 +10,18 @@ stale).
 
 - `package.blood` — Blood package manifest (`weft`, with clock/stdout caps for
   the benchmark entry).
-- `weft.blood` — library implementation and two inline reference tests.
+- `weft.blood` — core library implementation and two inline reference tests.
+- `weft_wire.blood` — versioned binary encoding/decoding for ops, op lists,
+  actor tables and full snapshot state.
+- `weft_fugue.blood` — optional protocol-versioned Fugue/FugueMax ordering
+  mode (element graph, origins/sides, pending-origin handling).
 - `weft_tests.blood` — unit, convergence, transaction, undo/redo, coalescing,
-  anchor, snapshot/GC, compaction, UTF-8, seeded randomized, layout/allocation
-  budget and tree/hidden-cache invariant tests.
+  Fugue/FugueMax, wire/snapshot, underflow/GC, anchor, snapshot, compaction,
+  UTF-8, seeded randomized, layout/allocation budget and invariant tests.
 - `bench.blood` — open 1M lines, sequential 10k typing, materialize, tail
-  flush, 2k random edits, 1k anchor resolves, plus owned paste, remote batch,
-  undo/redo, range/line queries, snapshot/compaction and interleaved
-  edit+resolve workloads.
+  flush, 2k random edits, 1k anchor resolves, owned paste, remote batch,
+  undo/redo, range/line queries, snapshot/compaction, interleaved edit+resolve
+  and wire/snapshot workloads.
 - `flake.nix` — pins Blood 0.0.20 and provides `nix develop -c blood ...`.
 
 ## Data model and performance architecture
@@ -52,6 +56,19 @@ stale).
   and reconstructs the exact insertion chain. Only the last logical fragment
   of a run may own children. Old snapshots keep their piece ranges and text
   prefixes stable; stale split records remain only for snapshot reads.
+- **Optional Fugue/FugueMax ordering**: the default remains the RGA-like
+  parent-anchor tree (`OrderingMode.RgaV1`). `Doc.new_with_order` /
+  `Doc.from_text_with_order` opt into `FugueV1` or `FugueMaxV1`; local
+  `fugue_insert_local` and replicated `FugueInsertOp` carry left/right origins
+  (`Start`/`End`/`Element { frag, byte }`) and `FugueSide`, and replicate as
+  `Op.FugueInsert`. Internally a fragment's bytes are element nodes in a
+  two-sided origin tree (left children, node, right children; left siblings
+  sorted by element ID, right siblings by ID for Fugue or reverse right-origin
+  order then ID for FugueMax). Origins may arrive out of order and wait in
+  `fugue_pending` until both origins are active; duplicates are idempotent.
+  Fugue documents use full element-graph rebuilds and disable typing-run
+  coalescing/tail buffering; the default RGA paths and benchmarks are
+  unchanged.
 - **Delete ops and visibility cache**: concrete `{ frag, start, end }` spans
   clamped to logical fragment length plus `VersionVector`/`KnownSet`. Each
   active physical fragment caches merged hidden byte intervals (undo-hidden
@@ -82,7 +99,10 @@ stale).
   persistent insert (`insert_pieces_direct`) for small pure insertions, and
   local deletes use `delete_range_tree` to copy only boundary paths and skip
   fully covered subtrees; large/replacement splices fall back to persistent
-  `split`/`concat`/`splice`. Sequential `append_local` appends to a **typing tail** with coalesced pieces
+  `split`/`concat`/`splice`. Delete-path internal nodes rebalance underfull
+  children via `kids_rebalance_underflow`/`join_level` (leaf/child merge or
+  redistribution; `LEAF_MIN_ITEMS=16`, `LEAF_MIN_BYTES=16 KiB`,
+  `INT_MIN=16`). Sequential `append_local` appends to a **typing tail** with coalesced pieces
   and binary-searchable cumulative byte/line prefix arrays (`tail_end`,
   `tail_line_end`). Tail is flushed by `snapshot`, middle edits/deletes,
   remote/undo updates or rebuild; all read APIs include pending tail text.
@@ -117,15 +137,36 @@ stale).
   `Doc.compact_nodes` performs iterative mark-copy GC from the current root
   and all live snapshot roots, remapping live roots and dropping unreachable
   path-copied nodes.
-- **Compaction**: `compact(pins)` drops inactive (undone) delete ops owned by
-  the local actor and not protected by live undo/redo stacks or pins; it
+- **Wire/serialization**: `weft_wire.blood` implements a provisional
+  versioned binary codec (`WIRE_VERSION=1`, magic headers): `encode_op`/
+  `decode_op`, `encode_ops`/`decode_ops`, `encode_actor_table`/
+  `decode_actor_table`, and `encode_snapshot_state`/`decode_snapshot_state`.
+  Variable-length integers, length-checked byte/string fields (UTF-8 validated
+  on decode), bounded counts derived from remaining bytes, range/order checks,
+  and trailing-byte rejection make malformed/truncated inputs return `None`
+  cleanly. Ops cover Insert/Delete/Undo/FugueInsert; actor tables map unique
+  actor ids to unique non-empty names (`Doc.set_actor_name`/`actor_name`/
+  `actor_table`); snapshot state serializes scalar/version/known/actor-table,
+  active runs with edit bounds and optional Fugue metadata, deletes, undo
+  state, undo/redo transaction stacks and ordering mode (outbox/in-flight sync
+  tail is caller-managed). The schema is versioned and explicitly provisional
+  pending Tyxt `PROTOCOL.org`/`ROPE.org` agreement.
+- **Compaction/GC**: `compact(pins)` drops inactive (undone) delete ops owned
+  by the local actor and not protected by live undo/redo stacks or pins; it
   rebuilds the physical target index and keeps visibility unchanged.
   Remote-owned inactive deletes are retained by default because the remote
   owner may still redo. `compact_with_ack(pins, acked)` accepts an explicit
   acknowledged retired-history frontier: inactive deletes at or below the
   frontier may be dropped when not pinned, under the caller's contract that no
-  future UndoOp will reference those delete edits. Active deletes, fragments,
-  snapshots and pending targets are retained.
+  future UndoOp will reference those delete edits. `compact_fragments()`
+  reclaims stale split-run text records not referenced by the active tree,
+  pending tail, active run ranges or live snapshots (leaving stable index
+  stubs). `compact_history(pins, acked)` retires acknowledged local undo/redo
+  transactions and visible even-count undo-state entries while retaining
+  hidden odd-count visibility state and pins. `compact_all(pins, acked)`
+  runs delete/history/fragment/arena compaction and returns a
+  `CompactReport`; active deletes, active fragments, pending targets and live
+  snapshot text are retained.
 
 ## API summary
 
@@ -150,18 +191,29 @@ Local edits: `append_local(text)`, `append_local_owned(move text)`,
 Remote/sync: `valid_op(op)`, `apply_insert`, `apply_delete`, `apply_undo`,
 `apply_remote`, `apply_remote_ops`, `apply_transaction`.
 
-Maintenance: `release_snapshot(snap)`, `compact_nodes()`, `compact(pins)`,
-`compact_with_ack(pins, acked)`.
+Maintenance/GC: `release_snapshot(snap)`, `compact_nodes()`,
+`compact_fragments()`, `compact_history(pins, acked)`, `compact_all(pins, acked)`,
+`compact(pins)`, `compact_with_ack(pins, acked)`.
+
+Wire/ordering: `encode_op`, `decode_op`, `encode_ops`, `decode_ops`,
+`ActorTable` (`new`, `len`, `set`, `name`, `entries`), `encode_actor_table`,
+`decode_actor_table`, `encode_snapshot_state`, `decode_snapshot_state`,
+`Doc.set_actor_name`, `Doc.actor_name`, `Doc.actor_table`; ordering
+`OrderingMode` (`RgaV1`, `FugueV1`, `FugueMaxV1`), `FugueOrigin`, `FugueSide`,
+`FugueElementId`, `FugueMeta`, `FugueInsertOp`, `Doc.new_with_order`,
+`Doc.from_text_with_order`, `Doc.order_mode`, `Doc.fugue_insert_local`, and
+`Op.FugueInsert`.
 
 Types: `FragmentId`, `EditId`, `TransactionId`, `Anchor`, `VersionVector`,
 `KnownSet`, `InsertOp`, `DeleteOp`, `DeleteTarget`, `UndoOp`, `UndoChange`,
-`Op`, `Transaction`, `Snapshot`, `Stats`.
+`Op`, `Transaction`, `Snapshot`, `Stats`, `CompactReport`, `FugueInsertOp`,
+`FugueOrigin`, `FugueSide`, `FugueElementId`, `FugueMeta`, `OrderingMode`.
 
 ## Verification and benchmark
 
 ```
 nix develop -c blood check
-nix develop -c blood test          # 57 test declarations; seeded tests sweep 8 seeds by default
+nix develop -c blood test          # 69 test declarations; seeded tests sweep 8 seeds by default
 nix develop -c blood test --release
 nix develop -c blood test --seeds 0:100 -k seeded
 nix develop -c blood test --release --asan
@@ -174,73 +226,67 @@ Observed on Linux x86_64 (Blood 0.0.20, release build, representative runs):
 
 ```
 open_1m_lines_ms=0 withinBudget=true
-type_10000_chars_total_us=540..688 per_keystroke_ns=54..68
+type_10000_chars_total_us=598..659 per_keystroke_ns=59..65
 typing_runs=2 typing_tail_pieces=2 typing_allocs=10057 typing_buffer_copies=0
 materialize_12mb_ms=0
 fragments=10001 nodes=192
 flush_tail_ms=0
-random_edits_2000_us=1410..1618
-anchor_resolve_1000_us=369..514
+random_edits_2000_us=1913..2020
+anchor_resolve_1000_us=365..389
 final_nodes=6301 final_fragments=10997 final_runs=998
-paste_owned_64kb_us=11..14
-remote_batch_400_us=863..1185
-undo_redo_500_us=285..323
-queries_1000_us=1070..1141
-snapshot_compact_200_us=141..158
-interleaved_edit_resolve_200_us=278..323
+paste_owned_64kb_us=12..13
+remote_batch_400_us=877..902
+undo_redo_500_us=281..355
+queries_1000_us=1070..1092
+snapshot_compact_200_us=148..175
+interleaved_edit_resolve_200_us=296..365
+wire_ops_1000_us=130..186 wire_ops_bytes=19372
+wire_snapshot_300_us=6371..6653 wire_snapshot_bytes=10500
 checks_ok=true
 ```
 
-Profile (`blood profile weft.main --release --alloc`, expanded benchmark):
-`~68K allocs`, `~65 MiB cumulative`, `~14K buffer copies`, wall ~9.5 ms.
-Compared with the pre-change baseline (`~147-160 ns`/key, `10,001` logical
-fragments, `192` B-tree nodes after typing; pre-change profile on the original
-benchmark: `~147K allocs`, `~642 MiB` cumulative, `~49K` buffer copies;
-original spike baseline was `~250 ns`/key and `41,496` nodes), typing now
-coalesces into two physical runs/two tail pieces with `10,057` typing-loop
-allocs and zero buffer copies, and keeps 192 B-tree nodes. Random local edits
-dropped to ~1.4-1.6 ms with only ~6.3K retained arena nodes (intentionally
-retained until `compact_nodes`), and anchor resolution dropped to ~0.4-0.5 ms
-with the child-prefix cache. Note that the current profile uses the expanded
-benchmark (extra paste/remote/query/compaction workloads), so its `~68K allocs
-/ ~65 MiB / ~14K copies` are lower despite doing more work. Sanitizer runs
-(`--asan`, `--ubsan`) and 100 seeded cases per seeded test pass on Linux
-x86_64; macOS/arm64 hosts are not verified here.
+Profile (`blood profile weft.main --release --alloc`, expanded benchmark
+including wire/snapshot workloads): `~90K allocs`, `~91 MiB cumulative`,
+`~14K buffer copies`, wall ~16 ms. Compared with the pre-change baseline
+(`~147-160 ns`/key, `10,001` logical fragments, `192` B-tree nodes after
+typing; pre-change profile on the original benchmark: `~147K allocs`,
+`~642 MiB` cumulative, `~49K` buffer copies; original spike baseline was
+`~250 ns`/key and `41,496` nodes), typing now coalesces into two physical
+runs/two tail pieces with `10,057` typing-loop allocs and zero buffer copies,
+and keeps 192 B-tree nodes. Random local edits run ~2 ms with only ~6.3K
+retained arena nodes (intentionally retained until `compact_nodes`), and
+anchor resolution runs ~0.37 ms with the child-prefix cache. Fugue and wire
+live under the same test/benchmark umbrella without affecting the default RGA
+paths. Sanitizer runs (`--asan`, `--ubsan`) and 100 seeded cases per seeded
+test pass on Linux x86_64; macOS/arm64 hosts are not verified here.
 
 ## Known limits / next steps
 
-- **Placement index**: anchor resolution walks the active parent chain and
-  uses cached subtree totals plus binary-searched child-prefix tables. It
-  avoids O(F) placement rebuilds and high-fanout sibling scans; the ancestor
-  path itself is still walked linearly in tree depth rather than through a
-  stable order-label/segment index.
-- **Coalescing storage**: the active run's text buffer is appended
-  monotonically and per-edit cumulative bounds are retained; branching on an
-  interior logical child splits the run into prefix/singleton/suffix records.
-  Old records/ranges stay readable for snapshots, but run extension does not
-  copy a new immutable record per keystroke. Full origin-chain metadata
-  compression and per-edit range compression in undo/transactions are not
-  implemented.
-- **B-tree underflow/layout**: split/concat/splice, direct insert and direct
-  delete maintain cached summaries, child height and delete path-copying, but
-  lazy underflow rebalancing (borrow/merge) is still not implemented; underfull
-  leaves may remain after deletes. Direct pure insertion is limited to small
-  new piece batches (`<= PIECE_CHUNK`); large pastes/replacements use the
-  split/concat path. Layout constants are unchanged from the tuned
-  64/32/64 KiB/8 KiB set.
+- **Ordering modes**: default `RgaV1` keeps the existing parent-anchor
+  Lamport/actor/seq tree. Opt-in `FugueV1`/`FugueMaxV1` uses an element graph
+  rebuilt on edits (no typing-run coalescing, tail buffering or incremental
+  B-tree splice path yet) and remains a separate protocol-versioned mode;
+  mixing RGA `InsertOp` and `FugueInsertOp` in one document is rejected.
+- **Wire schema**: the versioned binary codec is provisional version 1. It is
+  validated/fuzz-tested against malformed inputs and round-trips ops/state,
+  but must still be aligned with Tyxt `PROTOCOL.org`/`ROPE.org` before freezing
+  as a cross-implementation format. Snapshot state excludes the outbox/in-flight
+  sync tail (caller-managed) and does not embed live snapshot-slot handles.
 - **Compaction/GC**: `compact_nodes` reclaims unreachable B-tree nodes and
-  remaps live snapshot root slots. Delete compaction handles inactive
-  tombstones (with explicit acknowledged retired-history frontier for remote
-  ones). Automated fragment/text/undo-history GC, shallow checkpoints, and
-  owning snapshot payloads independent of the arena are not implemented; a
-  released snapshot is invalid by design.
-- **Deferred protocol/platform work**: no wire/snapshot serialization yet
-  (must be agreed with Tyxt `PROTOCOL.org`/`ROPE.org`, including actor tables
-  and idempotence/fuzz tests); no mmap/file-backed leaves or reload epochs; no
-  Fugue/FugueMax ordering change (requires a protocol-versioned decision);
-  no cross-thread shared arena snapshots or background readers.
-- **Validation harness**: deterministic unit/seeded randomized/oracle tests,
-  hidden-cache oracle, allocation/layout budget gates and the expanded
-  `bench_*` workloads cover the implementation; there is no external Loro/yrs/
-  Zed differential runner or long-running randomized fuzz campaign beyond
-  `--seeds`. `blood profile --lines` is unavailable without `perf` on this host.
+  remaps live snapshot root slots; `compact_fragments` releases stale split-run
+  text; `compact_history`/`compact_with_ack` require the caller's explicit
+  acknowledged retired-history frontier and retain active fragments, hidden
+  visibility state, pending targets and snapshot text. Automatic fragment/
+  active-history GC, shallow-cut rejection semantics and long-lived durable
+  checkpoints are not implemented; released snapshots are invalid by design.
+- **Placement/B-tree**: anchor resolution walks the active parent chain with
+  cached subtree totals and binary-searched child prefixes; the ancestor path
+  itself is linear in depth rather than an order-label/segment index. Deletes
+  rebalance underfull subtrees, but layout constants remain 64/32/64 KiB/8 KiB
+  and direct pure insertion is limited to `<= PIECE_CHUNK`; large pastes use
+  split/concat.
+- **Platform/environment**: no mmap/file-backed lazy leaves, reload epochs or
+  cross-thread shared-arena readers (kept out of scope as platform/ownership
+  specific); macOS/arm64 hosts and external Loro/yrs/Zed differential oracles
+  are not verified here. `blood profile --lines` is unavailable without `perf`
+  on this host.
