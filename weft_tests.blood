@@ -752,7 +752,9 @@ priv fn tree_ok(d: Doc) -> bool {
     if d.frag_hidden.len() != d.frags.len()
         || d.frag_dirty.len() != d.frags.len()
         || d.frag_sub.len() != d.frags.len()
-        || d.frag_sub_dirty.len() != d.frags.len() {
+        || d.frag_sub_dirty.len() != d.frags.len()
+        || d.frag_child_prefix.len() != d.frags.len()
+        || d.frag_child_prefix_dirty.len() != d.frags.len() {
         return false
     }
     ok
@@ -764,6 +766,8 @@ priv fn assert_matches_rebuild(d: Doc) {
     assert copy.text() == d.text()
     assert copy.byte_len() == d.byte_len()
     assert copy.line_count() == d.line_count()
+    assert hidden_cache_ok(d)
+    assert hidden_cache_ok(copy)
     let st = d.stats()
     assert copy.nodes[copy.root.to_u64()].bytes == st.bytes
     assert copy.nodes[copy.root.to_u64()].lines == st.lines
@@ -1651,4 +1655,254 @@ test "coalesced long session stays run and node bounded" {
     assert d.byte_len() == 2001u64
     assert tree_ok(d)
     assert hidden_cache_ok(d)
+}
+
+test "long coalesced run interior anchors binary search and delete targets" {
+    let d = Doc.new_from_text(1u32, "ab")
+    let i = 0u64
+    while i < 1000u64 {
+        let _ = d.append_local("x")
+        i += 1u64
+    }
+    assert d.run_count() == 2u64
+    assert d.byte_len() == 1002u64
+    let snap0 = d.snapshot()
+    let midfrag = FragmentId { actor: 1u32, seq: 501u64 }
+    let a0 = Anchor { frag: .Some(midfrag), offset: 0u32, bias_right: false }
+    let a1 = Anchor { frag: .Some(midfrag), offset: 1u32, bias_right: false }
+    let a1r = Anchor { frag: .Some(midfrag), offset: 1u32, bias_right: true }
+    assert d.resolve(a0) == 502u64
+    assert d.resolve(a1) == 503u64
+    assert d.resolve(a1r) == 1002u64
+    assert d.resolve(a0) == resolve_exact(d, a0)
+    assert d.resolve(a1) == resolve_exact(d, a1)
+    assert d.resolve(a1r) == resolve_exact(d, a1r)
+    assert d.resolve_at(snap0, a0) == 502u64
+    let _ = d.insert_local(502u64, "Q")
+    assert d.byte_len() == 1003u64
+    assert d.text_range(500u64, 505u64) == "xxQxx"
+    assert d.text_at(snap0).len() == 1002u64
+    assert d.resolve(a0) == resolve_exact(d, a0)
+    assert d.resolve(a1) == resolve_exact(d, a1)
+    assert d.resolve(a1r) == resolve_exact(d, a1r)
+    let del = d.delete_local(400u64, 600u64)
+    assert del.targets.len() >= 1u64
+    assert d.byte_len() == 803u64
+    assert hidden_cache_ok(d)
+    assert tree_ok(d)
+    assert_matches_rebuild(d)
+    assert d.undo()
+    assert d.byte_len() == 1003u64
+    assert d.text_range(500u64, 505u64) == "xxQxx"
+    assert d.redo()
+    assert d.byte_len() == 803u64
+    assert tree_ok(d)
+    assert_matches_rebuild(d)
+}
+
+test "direct tree insert delete boundaries and large paste fallback" {
+    let d = Doc.new_from_text(1u32, "abcdef\n")
+    let i = 0u64
+    while i < 12u64 {
+        let pos = i % (d.byte_len() + 1u64)
+        let _ = d.insert_local(pos, "xy")
+        assert tree_ok(d)
+        assert_matches_rebuild(d)
+        i += 1u64
+    }
+    let bigb = std.bytes.Bytes.with_capacity(10000u64)
+    let k = 0u64
+    while k < 10000u64 {
+        bigb.push_byte(97u8 + (k % 26u64).to_u8())
+        k += 1u64
+    }
+    let big = std.bytes.Bytes.into_str(move bigb) ?? ""
+    let before = d.byte_len()
+    let _ = d.insert_local(5u64, big)
+    assert d.byte_len() == before + 10000u64
+    assert tree_ok(d)
+    assert_matches_rebuild(d)
+    let _ = d.delete_local(0u64, 3000u64)
+    assert tree_ok(d)
+    assert_matches_rebuild(d)
+    let _ = d.delete_local(0u64, d.byte_len())
+    assert d.byte_len() == 0u64
+    assert tree_ok(d)
+    assert_matches_rebuild(d)
+}
+
+test "incremental visibility mixed zero and positive sibling spans" {
+    let d = Doc.new(2u32)
+    let ins_x = InsertOp {
+        id: FragmentId { actor: 2u32, seq: 2u64 },
+        edit: EditId { actor: 2u32, seq: 2u64 },
+        actor: 2u32,
+        seq: 2u64,
+        parent: Anchor.root(),
+        text: "XXX",
+        lamport: 10u64,
+    }
+    let ins_y = InsertOp {
+        id: FragmentId { actor: 2u32, seq: 1u64 },
+        edit: EditId { actor: 2u32, seq: 1u64 },
+        actor: 2u32,
+        seq: 1u64,
+        parent: Anchor.root(),
+        text: "YYY",
+        lamport: 5u64,
+    }
+    assert d.apply_insert(ins_x)
+    assert d.apply_insert(ins_y)
+    assert d.text() == "XXXYYY"
+    let observed = KnownSet.new()
+    assert observed.insert(2u32, 2u64)
+    let del = DeleteOp {
+        id: EditId { actor: 2u32, seq: 3u64 },
+        actor: 2u32,
+        seq: 3u64,
+        lamport: 20u64,
+        version: VersionVector.new(),
+        observed,
+        targets: [DeleteTarget {
+            frag: FragmentId { actor: 2u32, seq: 2u64 },
+            start: 0u32,
+            end: 3u32,
+        }],
+    }
+    assert d.apply_delete(del)
+    assert d.text() == "YYY"
+    let undo = UndoOp {
+        id: EditId { actor: 2u32, seq: 4u64 },
+        actor: 2u32,
+        seq: 4u64,
+        lamport: 30u64,
+        changes: [
+            UndoChange { edit: EditId { actor: 2u32, seq: 1u64 }, count: 1u64 },
+            UndoChange { edit: EditId { actor: 2u32, seq: 3u64 }, count: 1u64 },
+        ],
+    }
+    assert d.apply_undo(undo)
+    assert d.text() == "XXX"
+    assert tree_ok(d)
+    assert_matches_rebuild(d)
+}
+
+test "remote out of range parent offset keeps last_frag consistent with rebuild" {
+    let d = Doc.new_from_text(1u32, "abc")
+    let op = InsertOp {
+        id: FragmentId { actor: 2u32, seq: 1u64 },
+        edit: EditId { actor: 2u32, seq: 1u64 },
+        actor: 2u32,
+        seq: 1u64,
+        parent: Anchor {
+            frag: .Some(FragmentId { actor: 0u32, seq: 1u64 }),
+            offset: 10u32,
+            bias_right: true,
+        },
+        text: "X",
+        lamport: 5u64,
+    }
+    assert d.apply_insert(op)
+    assert d.text() == "abcX"
+    let _ = d.append_local_owned("Y")
+    assert d.text() == "abcXY"
+    let snap = d.snapshot()
+    assert d.text_at(snap) == "abcXY"
+    assert tree_ok(d)
+    assert_matches_rebuild(d)
+}
+
+test "rejected remote ops do not flush tail or mutate caches" {
+    let d = Doc.new_from_text(1u32, "abc")
+    let _ = d.append_local("x")
+    let tail_before = d.stats().tail_pieces
+    let nodes_before = d.node_count()
+    assert tail_before > 0u64
+    let bad_ins = InsertOp {
+        id: FragmentId { actor: 2u32, seq: 10u64 },
+        edit: EditId { actor: 2u32, seq: 10u64 },
+        actor: 3u32,
+        seq: 10u64,
+        parent: Anchor.root(),
+        text: "bad",
+        lamport: 5u64,
+    }
+    assert !d.apply_insert(bad_ins)
+    assert d.stats().tail_pieces == tail_before
+    assert d.node_count() == nodes_before
+    assert d.text() == "abcx"
+    let bad_del = DeleteOp {
+        id: EditId { actor: 2u32, seq: 11u64 },
+        actor: 2u32,
+        seq: 11u64,
+        lamport: 5u64,
+        version: VersionVector.new(),
+        observed: KnownSet.new(),
+        targets: [DeleteTarget {
+            frag: FragmentId { actor: 1u32, seq: 1u64 },
+            start: 0u32,
+            end: 2u32,
+        }],
+    }
+    assert !d.apply_delete(bad_del)
+    assert d.stats().tail_pieces == tail_before
+    assert d.node_count() == nodes_before
+    let bad_undo = UndoOp {
+        id: EditId { actor: 2u32, seq: 12u64 },
+        actor: 2u32,
+        seq: 12u64,
+        lamport: 6u64,
+        changes: [UndoChange { edit: EditId { actor: 1u32, seq: 1u64 }, count: 1u64 }],
+    }
+    assert !d.apply_undo(bad_undo)
+    assert d.stats().tail_pieces == tail_before
+    assert d.node_count() == nodes_before
+    assert d.text() == "abcx"
+}
+
+test "multiple pending delete targets on one missing fragment" {
+    let d = Doc.new_from_text(1u32, "abc")
+    let observed = KnownSet.new()
+    assert observed.insert(2u32, 1u64)
+    let del1 = DeleteOp {
+        id: EditId { actor: 3u32, seq: 1u64 },
+        actor: 3u32,
+        seq: 1u64,
+        lamport: 5u64,
+        version: VersionVector.new(),
+        observed: observed.clone(),
+        targets: [DeleteTarget {
+            frag: FragmentId { actor: 2u32, seq: 1u64 },
+            start: 0u32,
+            end: 1u32,
+        }],
+    }
+    let del2 = DeleteOp {
+        id: EditId { actor: 3u32, seq: 2u64 },
+        actor: 3u32,
+        seq: 2u64,
+        lamport: 6u64,
+        version: VersionVector.new(),
+        observed,
+        targets: [DeleteTarget {
+            frag: FragmentId { actor: 2u32, seq: 1u64 },
+            start: 2u32,
+            end: 3u32,
+        }],
+    }
+    assert d.apply_delete(del1)
+    assert d.apply_delete(del2)
+    let ins_x = InsertOp {
+        id: FragmentId { actor: 2u32, seq: 1u64 },
+        edit: EditId { actor: 2u32, seq: 1u64 },
+        actor: 2u32,
+        seq: 1u64,
+        parent: Anchor.root(),
+        text: "XYZ",
+        lamport: 10u64,
+    }
+    assert d.apply_insert(ins_x)
+    assert d.text() == "Yabc"
+    assert tree_ok(d)
+    assert_matches_rebuild(d)
 }

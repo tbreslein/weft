@@ -12,8 +12,8 @@ Weft is a standalone Blood CRDT rope library (MIT) intended for Tyxt. Package
 manifest is at the repo root (`package.blood`, name `weft`, Blood 0.0.20 via
 `flake.nix`). Files:
 
-- `weft.blood` — library implementation (~5.0k lines) + 2 inline tests.
-- `weft_tests.blood` — 49 additional tests (51 total declarations; 3 are
+- `weft.blood` — library implementation (~5.6k lines) + 2 inline tests.
+- `weft_tests.blood` — 55 additional tests (57 total declarations; 3 are
   seeded and sweep 8 seeds by default).
 - `bench.blood` — entry `weft.main` benchmark plus public `bench_*` workload
   helpers for owned paste, remote batches, undo/redo, range/line queries,
@@ -29,11 +29,11 @@ Verified commands (Linux x86_64, Blood 0.0.20):
 
 ```sh
 nix develop -c blood check
-nix develop -c blood test                 # 51 passed
-nix develop -c blood test --release       # 51 passed
+nix develop -c blood test                 # 57 passed
+nix develop -c blood test --release       # 57 passed
 nix develop -c blood test --seeds 0:100 -k seeded   # 100 seeds each passed
-nix develop -c blood test --release --asan         # 51 passed
-nix develop -c blood test --release --ubsan        # 51 passed
+nix develop -c blood test --release --asan         # 57 passed
+nix develop -c blood test --release --ubsan        # 57 passed
 nix develop -c blood build weft.main -o /tmp/weft-bench && /tmp/weft-bench
 nix develop -c blood profile weft.main --release --alloc
 ```
@@ -43,34 +43,35 @@ representative runs):
 
 ```
 open_1m_lines_ms=0 withinBudget=true
-type_10000_chars_total_us=539..679  per_keystroke_ns=53..67
+type_10000_chars_total_us=540..688  per_keystroke_ns=54..68
 materialize_12mb_ms=0
 fragments=10001 nodes=192
 flush_tail_ms=0
-random_edits_2000_us=4011..4216
-anchor_resolve_1000_us=2606..2961
+random_edits_2000_us=1410..1618
+anchor_resolve_1000_us=369..514
 typing_runs=2 typing_tail_pieces=2 typing_allocs=10057 typing_buffer_copies=0
-final_nodes=54318 final_fragments=10997 final_runs=998
-paste_owned_64kb_us=13..14
-remote_batch_400_us=1090..1125
-undo_redo_500_us=312..317
-queries_1000_us=1075..1141
-snapshot_compact_200_us=170..189
-interleaved_edit_resolve_200_us=329..358
+final_nodes=6301 final_fragments=10997 final_runs=998
+paste_owned_64kb_us=11..14
+remote_batch_400_us=863..1185
+undo_redo_500_us=285..323
+queries_1000_us=1070..1141
+snapshot_compact_200_us=141..158
+interleaved_edit_resolve_200_us=278..323
 checks_ok=true
 ```
 
 Profile (`blood profile weft.main --release --alloc`, expanded benchmark):
-`~125K allocs`, `~91 MiB cumulative`, `~13K buffer copies`, wall ~15 ms,
-instrumentation RSS ~37.5 MiB. Compared with the pre-change baseline
+`~68K allocs`, `~65 MiB cumulative`, `~14K buffer copies`, wall ~9.5 ms,
+instrumentation RSS ~36.6 MiB. Compared with the pre-change baseline
 (`~147K allocs` / `~642 MiB` / `~49K` copies on the original benchmark, and
 ~147-160 ns/key; original spike was ~250 ns/key and 41,496 nodes): typing is
 ~2-4x faster per keystroke, coalesces 10k public logical fragments into 2
 physical runs/2 tail pieces/192 B-tree nodes, typing allocs are ~10K with zero
-buffer copies in the typing loop, random edits retain ~54K arena nodes (for
-snapshots) instead of ~63K with deletion path allocation cleanup, and anchor
-resolution no longer rebuilds an O(F) placement array. The expanded benchmark
-profile is lower in allocs/copies despite running additional workloads.
+buffer copies in the typing loop, random edits retain ~6.3K arena nodes (for
+snapshots) and run ~1.4-1.6 ms (direct persistent insert/delete plus in-place
+hidden interval merging and allocation cleanup), and anchor resolution runs
+~0.4-0.5 ms using cached child prefix tables. The expanded benchmark profile is
+lower in allocs/bytes/wall time despite running additional workloads.
 
 ## 2. Current architecture and rules that must not regress
 
@@ -159,9 +160,13 @@ profile is lower in allocs/copies despite running additional workloads.
   split; normal coalesced/remote ops do not full rebuild.
 - `Doc.frag_sub` caches visible bytes per physical fragment subtree, with
   `frag_sub_dirty` propagation to ancestors (`mark_sub_dirty_from`,
-  `ensure_sub`). `resolve_start` walks the active parent chain and sums
-  preceding sibling/root subtree caches; there is no full placement array
-  rebuild after edits. `resolve_exact` remains the iterative tree-walk oracle.
+  `ensure_sub`). `Doc.frag_child_prefix` lazily caches sorted child effective
+  offsets with cumulative subtree bytes (sentinel total at end), invalidated
+  whenever a child list or child subtree changes; `resolve_indexed` binary
+  searches it for sibling/at-offset sums. `resolve_start` walks the active
+  parent chain (root fast path avoids path allocation); there is no full
+  placement array rebuild after edits. `resolve_exact` remains the iterative
+  tree-walk oracle.
 
 ### Visible rope B-tree and tail
 - Constants: `LEAF_MAX=64`, `INT_MAX=32`, `LEAF_BYTES=65536`, `PIECE_CHUNK=8192`.
@@ -179,11 +184,13 @@ profile is lower in allocs/copies despite running additional workloads.
   prefix arrays (`tail_index_of_byte`/`tail_index_of_line`). `anchor_at` and
   `locate_anchor` map run byte offsets to logical fragment IDs/offsets at
   internal boundaries to preserve both biases.
-- Local middle `insert_local`/`delete_local` use persistent `split_tree` /
-  `concat_nodes` / `splice_tree` with `collapse_root`; deletes with empty new
-  pieces use `drop_prefix_tree` to avoid constructing discarded middle
-  subtrees. Underflow borrow/merge rebalancing remains lax (underfull leaves
-  may remain).
+- Local middle `insert_local` uses `insert_pieces_direct` for pure small
+  insertions (single-descent persistent path copy, leaf split into two leaves,
+  exact line-count clipping at piece boundaries); large/replacement splices use
+  persistent `split_tree`/`concat_nodes`/`splice_tree`. Local deletes use
+  `delete_range_tree`, copying only boundary paths and skipping fully covered
+  subtrees instead of building/discarding split-middle trees. Underflow
+  borrow/merge rebalancing remains lax (underfull leaves may remain).
 - `emit_all_pieces` traverses physical runs: prefix text before the last
   logical fragment, then last logical text interleaved with children attached
   to the last logical id. Run text emission uses cached hidden intervals.
@@ -249,20 +256,31 @@ profile is lower in allocs/copies despite running additional workloads.
    alias, snapshot text/resolve across compaction, remote redo convergence and
    ack/pin behavior. (Fragments/text/undo-history GC and shallow/checkpoint
    contracts remain deferred.)
-4. **B-tree splice/concat allocation cleanup (#4)**: direct
-   `drop_prefix_tree` deletion (no discarded middle tree), avoided internal
-   `kids` clone in `split_tree`; final arena nodes for 2k random edits dropped
-   from ~63k to ~54k with benchmark/profile evidence. Underflow borrow/merge
-   and layout/arity tuning were intentionally not changed without a paired
-   win; current constants remain 64/32/64KiB/8KiB.
+4. **B-tree splice/concat allocation cleanup (#4)**: direct single-descent
+   persistent insert (`insert_pieces_direct`) and direct range delete
+   (`delete_range_tree`), avoided internal `kids` clone/sort allocation in
+   `add_fragment`, singleton/small-capacity `build_tree`, smaller traversal
+   stacks; final arena nodes for 2k random edits dropped from ~63k to ~6.3k
+   with random edits ~1.4-1.6ms and profile allocs ~68K / ~65MiB. Underflow
+   borrow/merge and layout/arity tuning were intentionally not changed without
+   a paired win; current constants remain 64/32/64KiB/8KiB.
 5. **Tail/query and owned paste cleanup (#5)**: cumulative tail byte/line
    prefix arrays with binary search, coalesced tail pieces, owned local paste
    APIs, hidden-interval-aware emission, reduced temporary allocations.
 6. **Validation/benchmark harness (#6)**: added layout/allocation/buffer-copy
-   gates, hidden-cache oracle, seeded coalesced convergence test, expanded
-   test count to 51, `bench_*` helpers plus extra benchmark lines, verified
-   `--asan`/`--ubsan`, 100 seeded cases per seeded test, and profile alloc
-   report.
+   gates, hidden-cache/prefix-cache invariants, seeded coalesced convergence
+   test, long-run interior/anchor/delete target test, direct tree boundary and
+   large-paste fallback tests, expanded test count to 57, `bench_*` helpers
+   plus extra benchmark lines, verified `--asan`/`--ubsan`, 100 seeded cases
+   per seeded test, and profile alloc report.
+   Also landed in this pass: in-place hidden interval merge, child-offset prefix
+   cache for binary-searched sibling subtree sums, binary-searched run logical
+   bounds and long-run undo scan bound, conditional `last_frag` recomputation
+   for remote inserts, skipped parent-span capture when a remote insert cannot
+   coalesce, and pre-validation/duplicate checks before flushing tail or
+   mutating caches. Reviewer-found fixes covered mixed zero/positive sibling
+   visibility spans, out-of-range parent offsets for `last_frag`, rejected-op
+   state immutability, and pending multi-target deletes.
 
 ### Still remaining / explicitly deferred
 7. **Wire/snapshot/op serialization + actor table** — deferred until Tyxt

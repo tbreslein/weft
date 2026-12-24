@@ -78,24 +78,28 @@ stale).
 - **Visible rope B-tree and tail**: persistent append-only arena of
   copy-on-write B-tree nodes (`LEAF_MAX=64`, `INT_MAX=32`, `LEAF_BYTES=64 KiB`,
   `PIECE_CHUNK=8 KiB`; 16-byte `Piece`). Nodes cache visible bytes/newline
-  counts and height. Local non-append inserts/deletes use persistent
-  `split`/`concat`/`splice` path copying; deletes use a direct
-  `drop_prefix_tree` path that avoids constructing discarded middle subtrees.
-  Sequential `append_local` appends to a **typing tail** with coalesced pieces
+  counts and height. Local non-append inserts use a direct single-descent
+  persistent insert (`insert_pieces_direct`) for small pure insertions, and
+  local deletes use `delete_range_tree` to copy only boundary paths and skip
+  fully covered subtrees; large/replacement splices fall back to persistent
+  `split`/`concat`/`splice`. Sequential `append_local` appends to a **typing tail** with coalesced pieces
   and binary-searchable cumulative byte/line prefix arrays (`tail_end`,
   `tail_line_end`). Tail is flushed by `snapshot`, middle edits/deletes,
   remote/undo updates or rebuild; all read APIs include pending tail text.
   `Doc.append_local_owned`/`insert_local_owned` consume their input string and
   avoid an extra input copy compared with the borrowing variants.
 - **Anchor resolution index**: per-fragment cached visible subtree lengths
-  (`frag_sub`, with dirty propagation to ancestors) replace full-document
-  placement rebuilds. `resolve`/`resolve_many` find an anchor's frame by
-  walking the active parent chain and summing sibling subtree caches, then use
-  the cached hidden intervals and child offsets; walking a long typing run
-  does not rebuild O(F) arrays. Anchors at interior logical fragments of a run
-  collapse/expand with the same bias and child-boundary semantics as
-  split fragments. `resolve_exact` remains the iterative tree-walk oracle in
-  seeded tests.
+  (`frag_sub`, with dirty propagation to ancestors) and lazily cached sorted
+  child-offset/subtree-prefix tables (`frag_child_prefix`, invalidated along
+  the ancestor path) replace full-document placement rebuilds. The child
+  prefix table makes sibling subtree sums and at-offset children binary
+  searches instead of O(fanout) scans. `resolve`/`resolve_many` find an
+  anchor's frame by walking the active parent chain, then use the cached hidden
+  intervals and child prefix offsets; walking a long typing run does not
+  rebuild O(F) arrays and run logical bounds are binary-searched. Anchors at
+  interior logical fragments of a run collapse/expand with the same bias and
+  child-boundary semantics as split fragments. `resolve_exact` remains the
+  iterative tree-walk oracle in seeded tests.
 - **Queries**: `text_range*`, line/offset queries, `anchor_at`, `line_of_offset`
   and `offset_of_line` descend cached B-tree totals; tail queries binary-search
   the tail prefix arrays. `count_lines` counts `\n` only using a scalar short
@@ -157,7 +161,7 @@ Types: `FragmentId`, `EditId`, `TransactionId`, `Anchor`, `VersionVector`,
 
 ```
 nix develop -c blood check
-nix develop -c blood test          # 51 test declarations; seeded tests sweep 8 seeds by default
+nix develop -c blood test          # 57 test declarations; seeded tests sweep 8 seeds by default
 nix develop -c blood test --release
 nix develop -c blood test --seeds 0:100 -k seeded
 nix develop -c blood test --release --asan
@@ -170,46 +174,46 @@ Observed on Linux x86_64 (Blood 0.0.20, release build, representative runs):
 
 ```
 open_1m_lines_ms=0 withinBudget=true
-type_10000_chars_total_us=539..679 per_keystroke_ns=53..67
+type_10000_chars_total_us=540..688 per_keystroke_ns=54..68
 typing_runs=2 typing_tail_pieces=2 typing_allocs=10057 typing_buffer_copies=0
 materialize_12mb_ms=0
 fragments=10001 nodes=192
 flush_tail_ms=0
-random_edits_2000_us=4011..4216
-anchor_resolve_1000_us=2600..2960
-final_nodes=54318 final_fragments=10997 final_runs=998
-paste_owned_64kb_us=13..14
-remote_batch_400_us=1090..1125
-undo_redo_500_us=312..317
-queries_1000_us=1075..1141
-snapshot_compact_200_us=170..189
-interleaved_edit_resolve_200_us=329..358
+random_edits_2000_us=1410..1618
+anchor_resolve_1000_us=369..514
+final_nodes=6301 final_fragments=10997 final_runs=998
+paste_owned_64kb_us=11..14
+remote_batch_400_us=863..1185
+undo_redo_500_us=285..323
+queries_1000_us=1070..1141
+snapshot_compact_200_us=141..158
+interleaved_edit_resolve_200_us=278..323
 checks_ok=true
 ```
 
 Profile (`blood profile weft.main --release --alloc`, expanded benchmark):
-`~125K allocs`, `~91 MiB cumulative`, `~13K buffer copies`, wall ~15ms.
+`~68K allocs`, `~65 MiB cumulative`, `~14K buffer copies`, wall ~9.5 ms.
 Compared with the pre-change baseline (`~147-160 ns`/key, `10,001` logical
 fragments, `192` B-tree nodes after typing; pre-change profile on the original
 benchmark: `~147K allocs`, `~642 MiB` cumulative, `~49K` buffer copies;
 original spike baseline was `~250 ns`/key and `41,496` nodes), typing now
 coalesces into two physical runs/two tail pieces with `10,057` typing-loop
 allocs and zero buffer copies, and keeps 192 B-tree nodes. Random local edits
-are roughly flat at ~4.0-4.2 ms with ~54K retained arena nodes (intentionally
-retained until `compact_nodes`), while anchor resolution is ~2x faster than the
-prior placement-cache path. Note that the current profile uses the expanded
-benchmark (extra paste/remote/query/compaction workloads), so its `~125K allocs
-/ ~91 MiB / ~13K copies` are lower despite doing more work. Sanitizer runs
+dropped to ~1.4-1.6 ms with only ~6.3K retained arena nodes (intentionally
+retained until `compact_nodes`), and anchor resolution dropped to ~0.4-0.5 ms
+with the child-prefix cache. Note that the current profile uses the expanded
+benchmark (extra paste/remote/query/compaction workloads), so its `~68K allocs
+/ ~65 MiB / ~14K copies` are lower despite doing more work. Sanitizer runs
 (`--asan`, `--ubsan`) and 100 seeded cases per seeded test pass on Linux
 x86_64; macOS/arm64 hosts are not verified here.
 
 ## Known limits / next steps
 
 - **Placement index**: anchor resolution walks the active parent chain and
-  sibling lists with cached subtree totals. It avoids O(F) placement rebuilds
-  and is fast for typing runs and shallow trees, but high-fanout deep trees are
-  not O(log) order-statistic segment lookups; a stable order-label/segment
-  index remains a future optimization if profiling demands it.
+  uses cached subtree totals plus binary-searched child-prefix tables. It
+  avoids O(F) placement rebuilds and high-fanout sibling scans; the ancestor
+  path itself is still walked linearly in tree depth rather than through a
+  stable order-label/segment index.
 - **Coalescing storage**: the active run's text buffer is appended
   monotonically and per-edit cumulative bounds are retained; branching on an
   interior logical child splits the run into prefix/singleton/suffix records.
@@ -217,10 +221,13 @@ x86_64; macOS/arm64 hosts are not verified here.
   copy a new immutable record per keystroke. Full origin-chain metadata
   compression and per-edit range compression in undo/transactions are not
   implemented.
-- **B-tree underflow**: split/concat/splice maintain cached summaries, child
-  height and delete path-copying, but lazy underflow rebalancing (borrow/merge)
-  is still not implemented; underfull leaves may remain after deletes. Layout
-  constants are unchanged from the tuned 64/32/64 KiB/8 KiB set.
+- **B-tree underflow/layout**: split/concat/splice, direct insert and direct
+  delete maintain cached summaries, child height and delete path-copying, but
+  lazy underflow rebalancing (borrow/merge) is still not implemented; underfull
+  leaves may remain after deletes. Direct pure insertion is limited to small
+  new piece batches (`<= PIECE_CHUNK`); large pastes/replacements use the
+  split/concat path. Layout constants are unchanged from the tuned
+  64/32/64 KiB/8 KiB set.
 - **Compaction/GC**: `compact_nodes` reclaims unreachable B-tree nodes and
   remaps live snapshot root slots. Delete compaction handles inactive
   tombstones (with explicit acknowledged retired-history frontier for remote
