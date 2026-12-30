@@ -2,4 +2,7 @@
 /result-*
 /.direnv
 **/.blood/
-/.opencode
+/.opencode/*
+!/.opencode/skills/
+/.opencode/skills/*
+!/.opencode/skills/blood-version-update/

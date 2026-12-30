@@ -756,30 +756,15 @@ pub fn encode_snapshot_state(doc: Doc) -> Vec<u8> {
         }
     }
     // Undo state sorted deterministically by (actor, seq).
-    let keys: Vec<EditId> = doc.undo_state.keys()
-    let sorted: Vec<EditId> = []
-    for k in keys {
-        let j = sorted.len()
-        let pos = j
-        let p = pos
-        let mut_l = 0u64
-        let mut_h = j
-        while mut_l < mut_h {
-            let mid = (mut_l + mut_h) / 2u64
-            let e = sorted[mid]
-            if e.actor < k.actor || (e.actor == k.actor && e.seq < k.seq) {
-                mut_l = mid + 1u64
-            } else {
-                mut_h = mid
-            }
+    let sorted: Vec<EditId> = doc.undo_state.keys()
+    sorted.sort_by { a, b =>
+        if a.actor != b.actor {
+            if a.actor < b.actor { .Less } else { .Greater }
+        } else if a.seq != b.seq {
+            if a.seq < b.seq { .Less } else { .Greater }
+        } else {
+            .Equal
         }
-        sorted.push(k)
-        let i = sorted.len() - 1u64
-        while i > mut_l {
-            sorted.items.set(i, sorted[i - 1u64])
-            i -= 1u64
-        }
-        sorted.items.set(mut_l, k)
     }
     wput_u64(mut v, sorted.len())
     for k in sorted {

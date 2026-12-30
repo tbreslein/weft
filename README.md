@@ -131,7 +131,7 @@ does not coalesce typing runs; the default RGA mode is unaffected.
 
 ## Development
 
-Weft pins Blood 0.0.20 through `flake.nix`:
+Weft pins Blood 0.0.28 through `flake.nix`:
 
 ```sh
 nix develop -c blood check

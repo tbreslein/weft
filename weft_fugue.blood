@@ -336,10 +336,7 @@ priv fn fugue_origin_present(doc: Doc, o: FugueOrigin) -> bool {
 
 priv fn fugue_try_attach(mut d: Doc, fi: u32) -> bool {
     let f = d.frags[fi.to_u64()]
-    let meta = match d.fugue_meta.get_view(f.id) {
-        .Some(m) => m.clone(),
-        .None => return false,
-    }
+    let .Some(meta) = d.fugue_meta.get_view(f.id).cloned() else { return false }
     if meta.side == .Left && meta.right is .End {
         return false
     }

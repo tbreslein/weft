@@ -3372,22 +3372,9 @@ priv fn apply_vis_spans(mut d: Doc, spans: Vec<VisSpan>) {
         }
         si += 1u64
     }
-    // Sort by old start ascending (insertion sort; affected set is small).
-    let i = 1u64
-    while i < chosen.len() {
-        let x = chosen[i]
-        let j = i
-        while j > 0u64 {
-            let p = chosen[j - 1u64]
-            if p.start > x.start {
-                chosen.items.set(j, p)
-                j -= 1u64
-            } else {
-                break
-            }
-        }
-        chosen.items.set(j, x)
-        i += 1u64
+    // Sort by old start ascending.
+    chosen.sort_by { a, b =>
+        if a.start < b.start { .Less } else if a.start > b.start { .Greater } else { .Equal }
     }
     // Equal-start or overlapping old spans cannot be spliced independently
     // (a zero-length hidden sibling can share a start with a visible sibling):

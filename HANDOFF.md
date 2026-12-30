@@ -9,7 +9,7 @@ are marked historical and may contain stale line numbers/baselines.
 ## 1. Current state
 
 Weft is a standalone Blood CRDT rope library (MIT) intended for Tyxt. Package
-manifest is at the repo root (`package.blood`, name `weft`, Blood 0.0.20 via
+manifest is at the repo root (`package.blood`, name `weft`, Blood 0.0.28 via
 `flake.nix`). Files:
 
 - `weft.blood` — core library implementation (~5.8k lines) + 2 inline tests.
@@ -29,7 +29,7 @@ manifest is at the repo root (`package.blood`, name `weft`, Blood 0.0.20 via
   test matrix and benchmark workloads (used as a checklist; baseline/layout
   references are stale).
 
-Verified commands (Linux x86_64, Blood 0.0.20):
+Verified commands (Linux x86_64, Blood 0.0.20 baseline):
 
 ```sh
 nix develop -c blood check
