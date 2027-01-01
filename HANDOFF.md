@@ -1,6 +1,6 @@
 # Weft handoff — current state and remaining work
 
-Date: 2026-12-24. This supersedes the earlier baseline handoff. The current
+Date: 2027-01-01. This supersedes the earlier baseline handoff. The current
 implementation is in `weft.blood`; `README.md` is the current public API/user
 documentation. Two historical design references remain in `research/`
 (`consolidated-architecture.md`, `consolidated-validation-roadmap.md`); they
@@ -9,7 +9,7 @@ are marked historical and may contain stale line numbers/baselines.
 ## 1. Current state
 
 Weft is a standalone Blood CRDT rope library (MIT) intended for Tyxt. Package
-manifest is at the repo root (`package.blood`, name `weft`, Blood 0.0.28 via
+manifest is at the repo root (`package.blood`, name `weft`, Blood 0.0.30 via
 `flake.nix`). Files:
 
 - `weft.blood` — core library implementation (~5.8k lines) + 2 inline tests.
@@ -28,6 +28,10 @@ manifest is at the repo root (`package.blood`, name `weft`, Blood 0.0.28 via
 - `research/consolidated-validation-roadmap.md` — historical invariants I1–I12,
   test matrix and benchmark workloads (used as a checklist; baseline/layout
   references are stale).
+
+Verified on macOS arm64 with Blood 0.0.30 (`BLOOD_TOOLCHAIN=local`):
+`blood check` and all five test commands below passed with the listed counts.
+`blood lint` exited 1 with the same 46 warnings and 44 advisories as 0.0.28.
 
 Verified commands (Linux x86_64, Blood 0.0.20 baseline):
 

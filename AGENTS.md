@@ -9,7 +9,7 @@ architecture, and known limits. `research/` keeps two historical design
 references (marked historical; line numbers/baselines may be stale).
 
 The Blood package is at the repo root (`package.blood`, `weft.blood`,
-`weft_tests.blood`, `bench.blood`). The flake pins Blood 0.0.28 for Linux and
+`weft_tests.blood`, `bench.blood`). The flake pins Blood 0.0.30 for Linux and
 macOS hosts.
 
 Common commands:

@@ -131,7 +131,8 @@ does not coalesce typing runs; the default RGA mode is unaffected.
 
 ## Development
 
-Weft pins Blood 0.0.28 through `flake.nix`:
+Weft pins Blood 0.0.30 through `flake.nix`. On Linux and macOS arm64,
+Blood requires Clang 18+ or Apple Clang 17+.
 
 ```sh
 nix develop -c blood check
@@ -145,7 +146,10 @@ nix develop -c blood build weft.main -o /tmp/weft-bench && /tmp/weft-bench
 nix develop -c blood profile weft.main --release --alloc
 ```
 
-The suite has 69 test declarations, including 4 seeded multi-replica tests.
+On macOS arm64 with Blood 0.0.30, `blood check` passed and all 69 tests passed
+in default, release, release ASan and release UBSan builds. All 4 seeded tests
+also passed 100 seeds each.
+
 Observed on Linux x86_64 (Blood 0.0.20, release build):
 
 | Workload | Result |
@@ -161,9 +165,6 @@ Observed on Linux x86_64 (Blood 0.0.20, release build):
 | 1k range/line/anchor queries | ~1.1 ms |
 | 200 snapshots + node compaction | ~150–175 µs |
 | Wire round-trip 1k ops / 300-edit snapshot | ~0.13–0.19 ms / ~6.4–6.7 ms |
-
-Sanitizer runs (`--asan`, `--ubsan`) and 100 seeds per seeded test pass on
-Linux x86_64; macOS/arm64 hosts are not verified here.
 
 ## Layout
 
